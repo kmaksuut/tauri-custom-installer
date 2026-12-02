@@ -105,7 +105,7 @@ export function getCliPackageVersion(): string {
   } catch {
     // ignore
   }
-  return '0.2.0';
+  return '0.3.0';
 }
 
 export function findDirUpwards(startDir: string, subPath: string): string | null {

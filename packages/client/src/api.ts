@@ -176,6 +176,13 @@ export class InstallerApi {
     return invoke<void>('minimize_installer');
   }
 
+  static async requestElevation(): Promise<void> {
+    if (!isTauriEnvironment()) {
+      return;
+    }
+    return invoke<void>('request_elevation');
+  }
+
   static async exitInstaller(): Promise<void> {
     if (!isTauriEnvironment()) {
       return;

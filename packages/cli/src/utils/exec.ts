@@ -1,15 +1,80 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export interface ExecOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
 }
 
-function escapeWinArg(arg: string): string {
-  if (!/[\s"&^|<>()%!]/.test(arg)) {
+export interface ResolvedWindowsCommand {
+  resolvedPath: string;
+  isBatch: boolean;
+}
+
+const BATCH_EXTS = new Set(['.cmd', '.bat']);
+
+/**
+ * Escapes an argument safely when invoking a Windows `.cmd` / `.bat` shim through `cmd.exe`.
+ * Native `.exe` / `.com` binaries NEVER pass through `cmd.exe` and use direct `shell: false` argv.
+ */
+export function escapeCmdBatchArg(arg: string): string {
+  if (arg.length === 0) {
+    return '""';
+  }
+  const hasSpecial = /[\s"&^|<>()%!]/.test(arg);
+  if (!hasSpecial) {
     return arg;
   }
-  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+  const crtQuoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+  return crtQuoted.replace(/([&|<>()%!^])/g, '^$1');
+}
+
+/**
+ * Resolves a command name on Windows against `PATH` and `PATHEXT` so native `.exe`/`.com`
+ * executables can be spawned directly with `shell: false` (eliminating `cmd.exe` injection risks).
+ */
+export function resolveWindowsExecutable(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedWindowsCommand {
+  const trimmed = command.trim();
+  const hasSep = trimmed.includes('\\') || trimmed.includes('/');
+  const ext = path.extname(trimmed).toLowerCase();
+
+  if (hasSep) {
+    return {
+      resolvedPath: trimmed,
+      isBatch: BATCH_EXTS.has(ext),
+    };
+  }
+
+  const pathExts = (env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+    .split(';')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  const pathDirs = (env.PATH || env.Path || '')
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  const candidates = ext ? [trimmed] : pathExts.map((pe) => `${trimmed}${pe}`);
+  for (const dir of pathDirs) {
+    for (const name of candidates) {
+      const full = path.join(dir, name);
+      if (fs.existsSync(full)) {
+        return {
+          resolvedPath: full,
+          isBatch: BATCH_EXTS.has(path.extname(full).toLowerCase()),
+        };
+      }
+    }
+  }
+
+  return {
+    resolvedPath: trimmed,
+    isBatch: BATCH_EXTS.has(ext),
+  };
 }
 
 function redactSensitiveArgs(args: string[]): string[] {
@@ -34,22 +99,41 @@ export function runProcess(
     const cwd = options.cwd || process.cwd();
     const env = { ...process.env, ...options.env };
 
-    const proc = isWindows
-      ? spawn(
+    let proc: ChildProcess;
+    if (isWindows) {
+      const resolved = resolveWindowsExecutable(command, env);
+      if (resolved.isBatch) {
+        const cmdLine = [
+          escapeCmdBatchArg(resolved.resolvedPath),
+          ...args.map(escapeCmdBatchArg),
+        ].join(' ');
+        proc = spawn(
           process.env.ComSpec || 'cmd.exe',
-          ['/d', '/s', '/c', `"${[command, ...args.map(escapeWinArg)].join(' ')}"`],
+          ['/d', '/s', '/c', `"${cmdLine}"`],
           {
             cwd,
             env,
             stdio: 'inherit',
+            shell: false,
             windowsVerbatimArguments: true,
           }
-        )
-      : spawn(command, args, {
+        );
+      } else {
+        proc = spawn(resolved.resolvedPath, args, {
           cwd,
           env,
           stdio: 'inherit',
+          shell: false,
         });
+      }
+    } else {
+      proc = spawn(command, args, {
+        cwd,
+        env,
+        stdio: 'inherit',
+        shell: false,
+      });
+    }
 
     proc.on('close', (code) => {
       if (code === 0) {

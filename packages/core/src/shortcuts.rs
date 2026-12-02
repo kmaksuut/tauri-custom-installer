@@ -301,7 +301,7 @@ pub fn create_shortcut_with_aumid(
             }
         }
 
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -500,7 +500,7 @@ pub fn pick_folder_dialog(initial_path: Option<&str>) -> Result<Option<String>, 
                 CoUninitialize();
             }
 
-            return Ok(selected_path);
+            Ok(selected_path)
         }
     }
 

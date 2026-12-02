@@ -1,9 +1,27 @@
 use std::path::Path;
 use crate::models::RunningProcessInfo;
 
+#[cfg(target_os = "windows")]
+fn normalize_win_path_for_scope(p: &Path) -> Option<String> {
+    if !p.exists() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    };
+    Some(stripped.trim_end_matches('\\').to_lowercase())
+}
+
 /// Checks for running processes matching `executable_name` and optionally scoped to `install_dir`.
-/// Uses Win32 ToolHelp32 + `QueryFullProcessImageNameW` so unrelated processes from other directories
-/// are not falsely matched when `install_dir` is provided and exists.
+/// Fail-closed when `install_dir` is provided:
+/// - If `install_dir` does not exist, returns `is_running = false` (never falls back to unscoped basename match).
+/// - If `OpenProcess` or `QueryFullProcessImageNameW` fails, the process is NOT treated as a match.
 pub fn check_running_process(executable_name: &str) -> RunningProcessInfo {
     check_running_process_in_dir(executable_name, None)
 }
@@ -29,18 +47,20 @@ pub fn check_running_process_in_dir(
         let target_with_ext = format!("{}.exe", target_base);
         let current_pid = std::process::id();
 
-        let normalized_dir = install_dir.and_then(|d| {
-            if d.exists() {
-                Some(
-                    d.to_string_lossy()
-                        .replace('/', "\\")
-                        .trim_end_matches('\\')
-                        .to_lowercase(),
-                )
-            } else {
-                None
-            }
-        });
+        let normalized_dir = match install_dir {
+            Some(d) => match normalize_win_path_for_scope(d) {
+                Some(norm) => Some(norm),
+                None => {
+                    // Fail-closed: requested install_dir does not exist
+                    return RunningProcessInfo {
+                        is_running: false,
+                        process_ids: Vec::new(),
+                        process_names: Vec::new(),
+                    };
+                }
+            },
+            None => None,
+        };
 
         let mut pids = Vec::new();
         let mut names = Vec::new();
@@ -71,8 +91,8 @@ pub fn check_running_process_in_dir(
                         let exe_lower = exe_name.to_lowercase();
 
                         if exe_lower == target_with_ext || exe_lower == target_base {
-                            let mut matches_scope = true;
-                            if let Some(ref dir_prefix) = normalized_dir {
+                            let matches_scope = if let Some(ref dir_prefix) = normalized_dir {
+                                let mut matched = false;
                                 let h_proc =
                                     OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                                 if !h_proc.is_null() {
@@ -85,17 +105,23 @@ pub fn check_running_process_in_dir(
                                         &mut img_len,
                                     ) != 0
                                     {
-                                        let full_path = String::from_utf16_lossy(
+                                        let raw_path = String::from_utf16_lossy(
                                             &img_buf[..img_len as usize],
                                         )
-                                        .replace('/', "\\")
-                                        .to_lowercase();
-                                        matches_scope = full_path
+                                        .replace('/', "\\");
+                                        let full_path = raw_path
+                                            .strip_prefix(r"\\?\")
+                                            .unwrap_or(&raw_path)
+                                            .to_lowercase();
+                                        matched = full_path
                                             .starts_with(&format!("{}\\", dir_prefix));
                                     }
                                     CloseHandle(h_proc);
                                 }
-                            }
+                                matched
+                            } else {
+                                true
+                            };
 
                             if matches_scope {
                                 pids.push(pid);
@@ -132,17 +158,34 @@ pub fn check_running_process_in_dir(
     }
 }
 
-/// Closes only processes belonging to the target application (`executable_name` inside `install_dir`).
-/// First sends `WM_CLOSE` to top-level windows for graceful shutdown, then terminates remaining processes.
-pub fn close_running_app_processes(
+/// Closes ONLY processes verified to originate from inside `install_dir`.
+/// Never terminates processes without an explicit directory scope.
+pub fn close_running_app_processes_strict(
     executable_name: &str,
-    install_dir: Option<&Path>,
+    install_dir: &Path,
 ) -> Result<(), String> {
-    let info = check_running_process_in_dir(executable_name, install_dir);
+    if !install_dir.exists() {
+        return Ok(());
+    }
+    let info = check_running_process_in_dir(executable_name, Some(install_dir));
     if !info.is_running {
         return Ok(());
     }
     kill_processes(&info.process_ids)
+}
+
+/// Closes processes matching `executable_name`; if `install_dir` is `None`, refuses to kill blindly.
+pub fn close_running_app_processes(
+    executable_name: &str,
+    install_dir: Option<&Path>,
+) -> Result<(), String> {
+    let Some(dir) = install_dir else {
+        return Err(
+            "UNVERIFIED_TARGET: Refusing to terminate processes without an explicit install directory."
+                .to_string(),
+        );
+    };
+    close_running_app_processes_strict(executable_name, dir)
 }
 
 pub fn kill_processes(pids: &[u32]) -> Result<(), String> {

@@ -1,0 +1,141 @@
+# Tauri Custom Installer (tci) — Full Technical Reference (v0.3.0)
+
+> Build fast, customizable, web-powered Windows Self-Extracting (SFX V3) installers for Tauri v2 applications using React, Svelte 5, Vue 3, Three.js, or Vanilla TypeScript.
+
+---
+
+## 1. Monorepo Layout
+
+- `packages/core` (`tauri-custom-installer-core` v0.3.0): Rust core library
+  - `src/footer.rs`: SFX V1/V2/V3 footer parser, canonical contiguous bounds validator (`validate_footer_bounds`), V2/V3 SHA-256 CTR armoring, Ed25519 signature verification (`verify_v3_footer`), stripped `uninstall.exe` emitter (`write_stripped_uninstaller`)
+  - `src/safe_fs.rs`: Reparse-point ancestor detection (`has_reparse_ancestor`), Win32 handle-relative containment (`verify_path_contained_no_reparse`), TOCTOU-safe deletion (`safe_remove_file`, `safe_remove_empty_dir`), atomic writes (`atomic_write_file`)
+  - `src/extractor.rs`: Streaming `.tar.zst` & `.zip` extraction (`StagedExtraction`), Zip-Slip/ADS/reserved-device path sanitization (`sanitize_archive_entry_path`), archive limits (4 GB/file, 16 GB total, 50k files, 1024-char paths), debug-only dev fallbacks
+  - `src/transaction.rs`: Full-lifecycle `InstallTransaction` journal (rollback for certs, registry snapshots, shortcuts, auxiliary files, and extracted payload)
+  - `src/uninstaller.rs`: Ownership-verified uninstall directory resolution (`verify_dir_ownership`), handle-safe file removal, certificate cleanup, scope-aware registry restoration, delayed cleanup worker
+  - `src/registry.rs`: Pre-mutation snapshots (`RegistrySnapshot`), `TciOwnerAppId` ownership markers, scope-isolated cleanup (`perUser` -> HKCU, `perMachine` -> HKLM), `TCI_DRY_RUN=1` sandbox (`HKCU\Software\tci-sandbox\...`)
+  - `src/certs.rs`: PEM/DER X.509 parsing, mandatory 64-char SHA-256 thumbprint pinning, store/scope allowlists (`Root`, `TrustedPublisher`, `CA`, `My`), `Root` CA opt-in (`allowRootCa`), Win32 CryptoAPI install & removal
+  - `src/process.rs`: Fail-closed Win32 ToolHelp32 + `QueryFullProcessImageNameW` directory-scoped process detection & termination
+  - `src/shortcuts.rs`: Native Win32 COM `IShellLinkW` + `IPropertyStore` (`System.AppUserModel.ID`) shortcuts & `IFileOpenDialog` folder picker
+  - `src/disk.rs`: Dangerous path deny-list, free disk space (`GetDiskFreeSpaceExW`), folder normalization
+  - `src/commands.rs`: Tauri IPC commands (`get_system_info`, `validate_install_path`, `select_folder`, `check_running`, `kill_running`, `request_elevation`, `start_installation`, `cancel_installation`, `launch_installed_app`, `open_external_url`, `start_uninstallation`, `minimize_installer`, `exit_installer`) & `HookErrorPolicy` (`required` | `bestEffort`)
+  - `src/lib.rs`: `register()`, strict `tci://` protocol handler (`script-src 'self' 'wasm-unsafe-eval' tci: http://tci.localhost`), CLI argument parser (`/S`, `/P`, `--uninstall`, `/D=<dir>`, `/ALLUSERS`, `/CURRENTUSER`, `/LOG=`, `/LANG=`)
+- `packages/runtime` (`tci-runtime` v0.3.0): Prebuilt Tauri v2 runtime executable stub
+- `packages/client` (`@tauri-custom-installer/client` v0.3.0, ESM): `InstallerApi`, `createInstallerStore`, `MockInstallerDriver`, i18n (11 locales + RTL), adapters (`/react`, `/svelte`, `/vue`, `/solid`)
+- `packages/cli` (`@tauri-custom-installer/cli` v0.3.0, CJS): `tci` CLI with streaming TAR+Zstd packager (`archiver.ts`), direct `shell: false` Windows execution (`exec.ts`), `tci-guard.js` obfuscator (`obfuscator.ts`), SFX V3 Ed25519 builder/inspector (`sfx.ts`)
+
+---
+
+## 2. SFX V3 Binary Format (`TCI_SFX_V3`)
+
+Layout inside `<AppName>-Setup-<Version>-<Arch>.exe`:
+1. `[0 .. runtime_size]`: `tci-runtime.exe` stub
+2. `[ui_offset .. payload_offset]`: `ui.zip` (armored via `SHA256("TCI_ARMOR_V3" || manifest_sha256 || ui_sha256 || le_u64(runtime_size) || 1 || le_u64(counter))`)
+3. `[payload_offset .. manifest_offset]`: `app_payload.tar.zst` or `.zip` (streamed via `SectionReader` in O(1) RAM)
+4. `[manifest_offset .. footer_start]`: `manifest.json` (armored via `TCI_ARMOR_V3` with tag `2`)
+5. `[footer_start .. footer_start + 360]`: 360-byte V3 Footer (`TCI_SFX_V3\0\x03\xfe\x20\x26\0`):
+   - `0..8`: `runtime_size` (u64 LE)
+   - `8..16`: `ui_offset` (u64 LE)
+   - `16..24`: `ui_size` (u64 LE)
+   - `24..32`: `payload_offset` (u64 LE)
+   - `32..40`: `payload_size` (u64 LE)
+   - `40..48`: `manifest_offset` (u64 LE)
+   - `48..56`: `manifest_size` (u64 LE)
+   - `56..88`: `payload_sha256` (32 bytes)
+   - `88..120`: `ui_sha256` (32 bytes)
+   - `120..152`: `manifest_sha256` (32 bytes)
+   - `152..184`: `runtime_sha256` (32 bytes)
+   - `184..216`: `ed25519_pubkey` (32 bytes)
+   - `216..280`: `setup_signature` (Ed25519 over `TCI_SFX_V3_SETUP || ...`)
+   - `280..344`: `uninstaller_signature` (Ed25519 over `TCI_SFX_V3_UNINST || ...` with `payload_size = 0`)
+   - `344..360`: `TCI_FOOTER_MAGIC_V3`
+6. Optional trailing Authenticode `WIN_CERTIFICATE` PKCS#7 signature
+
+When compiling `tci-runtime` with `TCI_TRUSTED_PUBKEY_HEX=<64-hex-chars>`, the runtime pins the publisher's Ed25519 public key and rejects any unsigned (V1/V2) or differently signed executable fail-closed.
+
+---
+
+## 3. Full `tci.config.json` Schema
+
+```jsonc
+{
+  "template": "react",
+  "productName": "Acme Studio",
+  "identifier": "com.acme.studio",
+  "version": "1.0.0",
+  "publisher": "Acme Software Inc.",
+  "mainBinaryName": "acme-studio.exe",
+  "obfuscate": true,
+  "ui": {
+    "root": "./installer",
+    "outDir": "./installer/dist"
+  },
+  "install": {
+    "mode": "perUser", // "perUser" | "perMachine" | "both"
+    "defaultDir": null,
+    "allowDowngrade": false,
+    "shortcuts": {
+      "desktop": true,
+      "startMenu": true,
+      "startMenuFolder": "Acme"
+    },
+    "autostart": "ask", // "ask" | "always" | "never"
+    "runAfterInstall": true,
+    "license": "./LICENSE",
+    "addToPath": false
+  },
+  "compression": "zstd", // "zstd" | "zip"
+  "certificates": [
+    {
+      "path": "./certs/acme-ca.cer",
+      "store": "TrustedPublisher", // "Root" | "TrustedPublisher" | "CA" | "My"
+      "scope": "currentUser", // "currentUser" | "localMachine"
+      "sha256Thumbprint": "64-hex-chars-required-in-release",
+      "removeOnUninstall": true,
+      "allowRootCa": false
+    }
+  ],
+  "sign": {
+    "pfxPath": "./certs/codesign.pfx",
+    "passwordEnv": "TCI_PFX_PASSWORD",
+    "timestampUrl": "http://timestamp.digicert.com",
+    "ed25519PrivateKeyPath": "./certs/tci-signing.key.pem",
+    "ed25519PrivateKeyEnv": "TCI_SIGNING_PRIVATE_KEY",
+    "ed25519PublicKeyHex": "64-hex-chars"
+  },
+  "output": "./dist"
+}
+```
+
+---
+
+## 4. CLI Commands (`tci` / `tauri-custom-installer`)
+
+| Command | Description |
+| --- | --- |
+| `tci init [-t template] [-m mode] [-y] [-f]` | Scaffold `./installer`, `tci.config.json`, `.gitignore`, and scripts |
+| `tci dev [--tauri]` | Launch Vite HMR simulator (`?scenario=...`) or sandboxed Tauri (`TCI_DRY_RUN=1`) |
+| `tci build [--release|--debug] [--arch x64|arm64|x86] [--skip-app-build] [--no-sign] [--dry-run]` | Compile app, stream `.tar.zst` payload, obfuscate UI, assemble SFX V3/V2 `.exe` |
+| `tci cert check [cert.cer]` | Locate `signtool.exe` and inspect certificate SHA-256 thumbprint |
+| `tci cert generate [--out-dir ./certs] [--subject "..."]` | Generate local dev `.cer` + `.key.pem` |
+| `tci cert keygen [--out-dir ./certs]` | Generate Ed25519 SFX V3 publisher signing keypair |
+| `tci cert verify <setup.exe>` | Inspect SFX footer, canonical bounds, Authenticode trailer, and Ed25519 signature |
+| `tci winget [-o ./winget]` | Generate `winget-pkgs` singleton manifest YAML |
+| `tci upgrade [--reset-ui] [--dry-run]` | Sync client SDK, core crate, and template glue |
+| `tci clean [--all] [--dry-run]` | Remove staging/payload caches |
+| `tci check` | Verify Node, Bun, Rust, Tauri CLI, prebuilt runtime, and config parity |
+
+---
+
+## 5. Client SDK (`@tauri-custom-installer/client`)
+
+- `InstallerApi`: `getSystemInfo`, `validateInstallPath`, `selectFolder`, `checkRunning`, `killRunning`, `requestElevation`, `startInstallation`, `cancelInstallation`, `launchInstalledApp`, `openExternalUrl`, `startUninstallation`, `minimizeInstaller`, `exitInstaller`
+- `createInstallerStore(config)`: Reactive store with automatic `MockInstallerDriver` fallback outside Tauri WebView
+- Framework bindings: `@tauri-custom-installer/client/react`, `/svelte`, `/vue`, `/solid`
+
+---
+
+## 6. Repository Maintenance & Release Automation
+
+- `npm run orchestrate`: Runs clean, version/repo sync (`package.json` + `Cargo.toml` + `packages/runtime/tauri.conf.json`), security/CSP/UI/AI audits, TS/Rust tests, and `npm pack --dry-run` checks.
+- `.github/workflows/ci.yml`: Runs `cargo test`, `cargo check`, `cargo clippy -D warnings`, `rustsec/audit-check`, client/CLI tests, `orchestrate:audit`, `npm pack --dry-run`, and builds all 5 templates.
+- `.github/workflows/release.yml`: Triggered on `v*` tags or `workflow_dispatch`; verifies tag-to-manifest version parity, creates GitHub Releases with `tci-runtime-x64.exe` + `.tgz` + `SHA256SUMS.txt`, and publishes `@tauri-custom-installer/client`, `@tauri-custom-installer/cli`, and `tauri-custom-installer` to `npmjs.com` (supports OIDC provenance and `NPM_TOKEN`).

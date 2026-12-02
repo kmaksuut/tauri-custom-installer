@@ -14,6 +14,14 @@ export interface ComponentDef {
     required: boolean;
     files: string[];
 }
+export interface CertificateEntry {
+    path: string;
+    store: 'Root' | 'TrustedPublisher' | 'CA' | 'My' | string;
+    scope: 'currentUser' | 'localMachine' | string;
+    sha256Thumbprint?: string;
+    removeOnUninstall?: boolean;
+    allowRootCa?: boolean;
+}
 export interface AppManifest {
     appName: string;
     appId: string;
@@ -41,6 +49,7 @@ export interface AppManifest {
     helpUrl?: string | null;
     updateUrl?: string | null;
     addToPath: boolean;
+    certificates?: CertificateEntry[];
 }
 export type InstallAction = 'install' | 'upgrade' | 'repair' | 'downgrade';
 export interface SystemInfo {
@@ -62,7 +71,7 @@ export interface SystemInfo {
     webview2_version?: string | null;
     manifest?: AppManifest;
 }
-export type ErrorCode = 'INSUFFICIENT_SPACE' | 'INVALID_PATH' | 'ACCESS_DENIED' | 'FILE_LOCKED' | 'CORRUPTED' | 'CANCELLED' | 'DOWNGRADE_BLOCKED' | 'APP_RUNNING' | 'WEBVIEW2' | 'INTERNAL_ERROR';
+export type ErrorCode = 'INSUFFICIENT_SPACE' | 'INVALID_PATH' | 'ACCESS_DENIED' | 'FILE_LOCKED' | 'CORRUPTED' | 'CANCELLED' | 'DOWNGRADE_BLOCKED' | 'APP_RUNNING' | 'ELEVATION_REQUIRED' | 'ELEVATION_CANCELLED' | 'MISSING_THUMBPRINT' | 'INVALID_THUMBPRINT' | 'UNVERIFIED_TARGET' | 'SECURITY' | 'WEBVIEW2' | 'INTERNAL_ERROR';
 export interface StructuredError {
     code: ErrorCode | string;
     message: string;

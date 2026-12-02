@@ -176,6 +176,8 @@ fn test_tar_zst_extraction_and_manifest_cleanup_preserves_user_files() {
         create_desktop_shortcut: false,
         create_start_menu_shortcut: false,
         auto_launch_on_startup: false,
+        installed_certificates: vec![],
+        registry_snapshot: None,
     };
 
     remove_installed_files_from_dir(&temp_dir, Some(&manifest), "bin/my-app.exe");
@@ -229,6 +231,8 @@ fn test_upgrade_stale_file_cleanup() {
         create_desktop_shortcut: false,
         create_start_menu_shortcut: false,
         auto_launch_on_startup: false,
+        installed_certificates: vec![],
+        registry_snapshot: None,
     };
 
     let new_files = vec![InstalledFileEntry {
@@ -263,7 +267,9 @@ fn test_footer_and_authenticode_scan_and_sha256() {
         manifest_size: 2,
         payload_sha256: payload_sha,
         ui_sha256: [0u8; 32],
+        format_version: 1,
         is_v2_armored: false,
+        ..Default::default()
     };
 
     let mut bytes = Vec::new();
@@ -523,7 +529,9 @@ fn test_sfx_v2_armor_roundtrip_and_authenticode_coexistence() {
         manifest_size: manifest_armored.len() as u64,
         payload_sha256,
         ui_sha256,
+        format_version: 2,
         is_v2_armored: true,
+        ..Default::default()
     };
 
     let signed_sfx_path = temp_dir.join("ArmoredSetup-signed.exe");

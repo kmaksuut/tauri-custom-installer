@@ -2,27 +2,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::ipc::Channel;
+use crate::certs::install_certificate_file_with_policy;
 use crate::disk::{
     get_default_install_dir, get_program_files_dir, normalize_selected_folder, validate_path,
 };
 use crate::extractor::{
-    cleanup_stale_upgrade_files, extract_from_best_source, get_authoritative_manifest,
-    read_install_manifest, request_cancel, write_install_manifest,
+    cleanup_stale_upgrade_files, extract_from_best_source_staged, get_authoritative_manifest,
+    read_install_manifest, request_cancel, sanitize_archive_entry_path, write_install_manifest,
 };
 use crate::footer::write_stripped_uninstaller;
 use crate::models::{
-    AppManifest, HookAction, InstallManifest, InstallOptions, InstallProgress, PathValidation,
-    RunningProcessInfo, SystemInfo, UninstallOptions, UninstallProgress,
+    AppManifest, HookAction, HookErrorPolicy, InstallManifest, InstallOptions, InstallProgress,
+    InstalledCertificateEntry, PathValidation, RunningProcessInfo, SystemInfo, UninstallOptions,
+    UninstallProgress,
 };
-use crate::process::{check_running_process_in_dir, close_running_app_processes};
+use crate::process::{check_running_process_in_dir, close_running_app_processes_strict};
 use crate::registry::{
-    check_existing_installation_with_name, determine_install_action, register_full_installation,
-    remove_stale_registrations,
+    check_existing_installation_with_name, determine_install_action, is_dry_run,
+    register_full_installation_with_snapshot, remove_stale_registrations_scoped,
+};
+use crate::safe_fs::{
+    atomic_write_file, has_reparse_ancestor, is_reparse_point, verify_path_contained_no_reparse,
 };
 use crate::shortcuts::{
     create_shortcut_with_aumid, get_desktop_dir, get_start_menu_dir, pick_folder_dialog,
 };
-use crate::uninstaller::execute_uninstallation;
+use crate::transaction::InstallTransaction;
+use crate::uninstaller::{execute_uninstallation, verify_dir_ownership};
 
 static LAST_INSTALLED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static INSTALL_IN_PROGRESS: std::sync::atomic::AtomicBool =
@@ -133,6 +139,76 @@ pub fn is_process_elevated() -> bool {
     }
 }
 
+/// Triggers a Windows UAC elevation prompt to relaunch the current installer executable
+/// with Administrator privileges (`ShellExecuteW` with `"runas"` verb).
+#[tauri::command]
+pub fn request_elevation() -> Result<(), String> {
+    if is_process_elevated() {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let exe_path = std::env::current_exe()
+            .map_err(|e| format!("Failed locating current executable: {}", e))?;
+
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        let params_str = raw_args
+            .iter()
+            .map(|a| {
+                if a.contains(' ') || a.contains('"') {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let to_wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+            let mut v: Vec<u16> = s.encode_wide().collect();
+            v.push(0);
+            v
+        };
+
+        let verb_w = to_wide(std::ffi::OsStr::new("runas"));
+        let file_w = to_wide(exe_path.as_os_str());
+        let params_w = to_wide(std::ffi::OsStr::new(&params_str));
+        let params_ptr = if params_str.is_empty() {
+            std::ptr::null()
+        } else {
+            params_w.as_ptr()
+        };
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_w.as_ptr(),
+                file_w.as_ptr(),
+                params_ptr,
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err(format!(
+                "ELEVATION_CANCELLED: Failed to launch elevated installer (ShellExecute code {}).",
+                res as isize
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("ELEVATION_UNSUPPORTED: UAC elevation is only supported on Windows.".to_string())
+    }
+}
+
 pub fn detect_webview2_version() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -204,6 +280,36 @@ fn resolve_manifest(
         m.uncompressed_size_bytes = req;
     }
     m
+}
+
+fn resolve_authoritative_process_dir(manifest: Option<&AppManifest>) -> Option<PathBuf> {
+    if let Ok(guard) = LAST_INSTALLED_DIR.lock() {
+        if let Some(ref dir) = *guard {
+            return Some(dir.clone());
+        }
+    }
+
+    if let Some(m) = manifest {
+        if let Some(ex) = check_existing_installation_with_name(&m.app_id, Some(&m.app_name)) {
+            if !ex.install_path.trim().is_empty() {
+                let candidate = PathBuf::from(ex.install_path.trim());
+                if verify_dir_ownership(&candidate, &m.app_id, &m.executable_name).is_ok() {
+                    return Some(candidate);
+                }
+            }
+        }
+        if detect_uninstall_mode() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(parent) = exe.parent() {
+                    if verify_dir_ownership(parent, &m.app_id, &m.executable_name).is_ok() {
+                        return Some(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[tauri::command]
@@ -317,33 +423,45 @@ pub fn check_running(
         .or(executable_name.as_deref())
         .unwrap_or("app.exe");
 
-    let dir_path = install_dir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    check_running_process_in_dir(exe, dir_path.as_deref())
+    let resolved_dir = resolve_authoritative_process_dir(manifest.as_ref()).or_else(|| {
+        install_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+
+    match resolved_dir {
+        Some(dir) if dir.exists() => check_running_process_in_dir(exe, Some(&dir)),
+        _ => RunningProcessInfo {
+            is_running: false,
+            process_ids: Vec::new(),
+            process_names: Vec::new(),
+        },
+    }
 }
 
 #[tauri::command]
 pub fn kill_running(
     pids: Option<Vec<u32>>,
-    executable_name: Option<String>,
-    install_dir: Option<String>,
+    _executable_name: Option<String>,
+    _install_dir: Option<String>,
 ) -> Result<(), String> {
-    let _ = pids; // Ignore untrusted PIDs from IPC; only close verified processes of our target app!
+    let _ = pids; // Ignore untrusted PIDs and install_dir from IPC!
     let manifest = get_authoritative_manifest();
     let exe = manifest
         .as_ref()
         .map(|m| m.executable_name.as_str())
         .filter(|s| !s.is_empty())
-        .or(executable_name.as_deref())
-        .unwrap_or("app.exe");
+        .ok_or_else(|| {
+            "SECURITY: Cannot terminate processes without an authoritative manifest.".to_string()
+        })?;
 
-    let dir_path = install_dir
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    close_running_app_processes(exe, dir_path.as_deref())
+    let dir = resolve_authoritative_process_dir(manifest.as_ref()).ok_or_else(|| {
+        "UNVERIFIED_TARGET: Cannot determine verified installation directory for process termination."
+            .to_string()
+    })?;
+
+    close_running_app_processes_strict(exe, &dir)
 }
 
 #[tauri::command]
@@ -364,6 +482,15 @@ where
     F: FnMut(InstallProgress),
 {
     let authoritative = get_authoritative_manifest();
+
+    #[cfg(not(debug_assertions))]
+    if authoritative.is_none() {
+        return Err(
+            "SECURITY: Missing or unverified authoritative installer manifest. Refusing to install in release mode."
+                .to_string(),
+        );
+    }
+
     if let Some(ref m) = authoritative {
         // Enforce trust boundary: override metadata from authoritative manifest
         options.app_name = m.app_name.clone();
@@ -378,6 +505,38 @@ where
         if options.publisher.trim().is_empty() {
             options.publisher = "Application Publisher".to_string();
         }
+    }
+
+    // Resolve effective installation scope respecting manifest policy
+    let effective_scope = if let Some(ref m) = authoritative {
+        if m.install_mode.eq_ignore_ascii_case("perMachine") {
+            "perMachine".to_string()
+        } else if m.install_mode.eq_ignore_ascii_case("perUser") {
+            "perUser".to_string()
+        } else {
+            options
+                .install_scope
+                .clone()
+                .filter(|s| s.eq_ignore_ascii_case("perMachine") || s.eq_ignore_ascii_case("perUser"))
+                .unwrap_or_else(|| "perUser".to_string())
+        }
+    } else {
+        options
+            .install_scope
+            .clone()
+            .unwrap_or_else(|| "perUser".to_string())
+    };
+    options.install_scope = Some(effective_scope.clone());
+
+    // Pre-flight UAC elevation check before touching disk (`TCI-10`)
+    if effective_scope.eq_ignore_ascii_case("perMachine")
+        && !is_dry_run()
+        && !is_process_elevated()
+    {
+        return Err(
+            "ELEVATION_REQUIRED: Administrator privileges are required for per-machine installation."
+                .to_string(),
+        );
     }
 
     let required_bytes = authoritative
@@ -418,54 +577,90 @@ where
     let target_dir = PathBuf::from(options.install_dir.trim());
     let old_install_manifest = read_install_manifest(&target_dir, &options.app_id);
 
-    // Close running app instances inside target_dir before overwriting
-    let _ = close_running_app_processes(&options.executable_name, Some(&target_dir));
+    // Close running app instances strictly inside `target_dir` before overwriting
+    if target_dir.exists() {
+        let _ = close_running_app_processes_strict(&options.executable_name, &target_dir);
+    }
 
     // Run declarative pre-install hooks if configured
     if let Some(ref m) = authoritative {
         if let Some(ref hooks) = m.hooks {
-            run_declarative_hooks(&hooks.pre_install, &target_dir)?;
+            let _ = run_declarative_hooks(&hooks.pre_install, &target_dir)?;
         }
     }
 
     INSTALL_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    // 3. Stream & extract payload with transactional rollback
-    let extraction_res = extract_from_best_source(
+    // 3. Stream & extract payload into a staged transaction (`TCI-04`)
+    let staged = match extract_from_best_source_staged(
         &target_dir,
         authoritative.as_ref().map(|m| m.uncompressed_size_bytes),
         &mut on_progress,
-    );
-
-    let report = match extraction_res {
-        Ok(r) => r,
+    ) {
+        Ok(s) => s,
         Err(e) => {
             INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(e);
         }
     };
 
-    // 4. If upgrading in-place, remove stale files from previous version's manifest
-    if let Some(ref old_m) = old_install_manifest {
-        cleanup_stale_upgrade_files(&target_dir, old_m, &report.files);
-    }
+    let report = staged.report.clone();
+    let url_schemes = authoritative
+        .as_ref()
+        .map(|m| m.url_schemes.clone())
+        .unwrap_or_default();
+    let file_associations: Vec<String> = authoritative
+        .as_ref()
+        .map(|m| {
+            m.file_associations
+                .iter()
+                .map(|a| a.ext.clone())
+                .collect()
+        })
+        .unwrap_or_default();
 
-    // 5. Write stripped `uninstall.exe` (without duplicating the multi-hundred-MB payload!)
+    let mut tx = InstallTransaction::new(
+        staged,
+        target_dir.clone(),
+        options.app_id.clone(),
+        options.app_name.clone(),
+        options.executable_name.clone(),
+        effective_scope.clone(),
+        url_schemes.clone(),
+        file_associations.clone(),
+    );
+
+    // 4. Write stripped `uninstall.exe` (fatal if writing fails)
     if let Ok(current_exe) = std::env::current_exe() {
         let uninstaller_dest = target_dir.join("uninstall.exe");
-        let _ = write_stripped_uninstaller(&current_exe, &uninstaller_dest);
+        if let Err(e) = write_stripped_uninstaller(&current_exe, &uninstaller_dest) {
+            tx.rollback();
+            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(e);
+        }
+        tx.created_extra_files.push(uninstaller_dest);
     }
 
-    // 6. Save onboarding data if provided
+    // 5. Save onboarding data atomically if provided
     if let Some(ref onboarding) = options.onboarding_data {
         let tci_dir = target_dir.join(".tci");
-        let _ = fs::create_dir_all(&tci_dir);
+        if let Err(e) = verify_path_contained_no_reparse(&target_dir, &tci_dir) {
+            tx.rollback();
+            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(e);
+        }
         if let Ok(json) = serde_json::to_vec_pretty(onboarding) {
-            let _ = fs::write(tci_dir.join("onboarding.json"), json);
+            let onboarding_path = tci_dir.join("onboarding.json");
+            if let Err(e) = atomic_write_file(&onboarding_path, &json) {
+                tx.rollback();
+                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(e);
+            }
+            tx.created_extra_files.push(onboarding_path);
         }
     }
 
-    // 7. Create Shortcuts via native Win32 COM (with AppUserModelID for toast notifications)
+    // 6. Create Shortcuts via native Win32 COM (with AppUserModelID)
     on_progress(InstallProgress {
         stage: "creating_shortcuts".into(),
         current_file: "Creating system shortcuts...".into(),
@@ -487,17 +682,20 @@ where
     if options.create_desktop_shortcut {
         if let Some(desktop) = get_desktop_dir() {
             let lnk_path = desktop.join(format!("{}.lnk", options.app_name));
-            if create_shortcut_with_aumid(
+            if let Err(e) = create_shortcut_with_aumid(
                 &exe_path,
                 &lnk_path,
                 &options.app_name,
                 &target_dir,
                 Some(&options.app_id),
-            )
-            .is_ok()
-            {
-                shortcuts_created.push(lnk_path.to_string_lossy().to_string());
+            ) {
+                tx.rollback();
+                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(e);
             }
+            let s = lnk_path.to_string_lossy().to_string();
+            shortcuts_created.push(s.clone());
+            tx.shortcuts_created.push(s);
         }
     }
 
@@ -508,21 +706,106 @@ where
                 _ => start_menu,
             };
             let lnk_path = folder.join(format!("{}.lnk", options.app_name));
-            if create_shortcut_with_aumid(
+            if let Err(e) = create_shortcut_with_aumid(
                 &exe_path,
                 &lnk_path,
                 &options.app_name,
                 &target_dir,
                 Some(&options.app_id),
-            )
-            .is_ok()
-            {
-                shortcuts_created.push(lnk_path.to_string_lossy().to_string());
+            ) {
+                tx.rollback();
+                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(e);
+            }
+            let s = lnk_path.to_string_lossy().to_string();
+            shortcuts_created.push(s.clone());
+            tx.shortcuts_created.push(s);
+        }
+    }
+
+    // 7. Register in Windows Registry with pre-mutation snapshots
+    on_progress(InstallProgress {
+        stage: "registering".into(),
+        current_file: "Registering application...".into(),
+        files_completed: report.files.len(),
+        total_files: report.files.len(),
+        bytes_extracted: report.bytes_extracted,
+        total_bytes: report.bytes_extracted,
+        speed_bps: 0,
+        eta_seconds: 0,
+        percent: 98.0,
+    });
+
+    if let (Some(ref old_m), Some(ref m)) = (&old_install_manifest, &authoritative) {
+        remove_stale_registrations_scoped(
+            &options.app_id,
+            Some(&effective_scope),
+            &old_m.url_schemes_registered,
+            &m.url_schemes,
+            &old_m.file_associations_registered,
+            &file_associations,
+            old_m.registry_snapshot.as_ref(),
+        );
+    }
+
+    let reg_snapshot = match register_full_installation_with_snapshot(
+        &options,
+        authoritative.as_ref(),
+        report.bytes_extracted,
+    ) {
+        Ok(snap) => snap,
+        Err(e) => {
+            tx.rollback();
+            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    tx.registry_snapshot = Some(reg_snapshot.clone());
+    tx.registry_applied = true;
+
+    // 8. Install bundled certificates & run declarative post-install hooks
+    let mut installed_certs: Vec<InstalledCertificateEntry> = Vec::new();
+    if let Some(ref m) = authoritative {
+        for cert in &m.certificates {
+            match install_certificate_file_with_policy(
+                &target_dir,
+                &cert.path,
+                &cert.store,
+                &cert.scope,
+                cert.sha256_thumbprint.as_deref(),
+                cert.remove_on_uninstall,
+                cert.allow_root_ca,
+            ) {
+                Ok(entry) => {
+                    tx.installed_certificates.push(entry.clone());
+                    installed_certs.push(entry);
+                }
+                Err(e) => {
+                    tx.rollback();
+                    INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+        }
+        if let Some(ref hooks) = m.hooks {
+            match run_declarative_hooks(&hooks.post_install, &target_dir) {
+                Ok(hook_report) => {
+                    for c in hook_report.installed_certificates {
+                        tx.installed_certificates.push(c.clone());
+                        installed_certs.push(c);
+                    }
+                    tx.created_extra_files.extend(hook_report.created_files);
+                }
+                Err(e) => {
+                    tx.rollback();
+                    INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Err(e);
+                }
             }
         }
     }
 
-    // 8. Write `.tci\manifest.json` so uninstall only removes installed files
+    // 9. Atomically write `.tci\manifest.json` (fatal if write fails!)
     let install_manifest = InstallManifest {
         app_id: options.app_id.clone(),
         app_name: options.app_name.clone(),
@@ -530,10 +813,7 @@ where
         publisher: options.publisher.clone(),
         executable_name: options.executable_name.clone(),
         install_dir: target_dir.to_string_lossy().to_string(),
-        install_scope: options
-            .install_scope
-            .clone()
-            .unwrap_or_else(|| "perUser".to_string()),
+        install_scope: effective_scope,
         installed_at: format!(
             "{}",
             std::time::SystemTime::now()
@@ -544,19 +824,8 @@ where
         files: report.files.clone(),
         directories: report.directories.clone(),
         shortcuts_created,
-        url_schemes_registered: authoritative
-            .as_ref()
-            .map(|m| m.url_schemes.clone())
-            .unwrap_or_default(),
-        file_associations_registered: authoritative
-            .as_ref()
-            .map(|m| {
-                m.file_associations
-                    .iter()
-                    .map(|a| a.ext.clone())
-                    .collect()
-            })
-            .unwrap_or_default(),
+        url_schemes_registered: url_schemes,
+        file_associations_registered: file_associations,
         added_to_path: options.add_to_path.unwrap_or_else(|| {
             authoritative.as_ref().map(|m| m.add_to_path).unwrap_or(false)
         }),
@@ -564,60 +833,28 @@ where
         create_desktop_shortcut: options.create_desktop_shortcut,
         create_start_menu_shortcut: options.create_start_menu_shortcut,
         auto_launch_on_startup: options.auto_launch_on_startup,
+        installed_certificates: installed_certs,
+        registry_snapshot: Some(reg_snapshot),
     };
-    let _ = write_install_manifest(&install_manifest);
 
-    // 9. Register in Windows Registry
-    on_progress(InstallProgress {
-        stage: "registering".into(),
-        current_file: "Registering application...".into(),
-        files_completed: report.files.len(),
-        total_files: report.files.len(),
-        bytes_extracted: report.bytes_extracted,
-        total_bytes: report.bytes_extracted,
-        speed_bps: 0,
-        eta_seconds: 0,
-        percent: 99.0,
-    });
-
-    if let (Some(ref old_m), Some(ref m)) = (&old_install_manifest, &authoritative) {
-        remove_stale_registrations(
-            &options.app_id,
-            &old_m.url_schemes_registered,
-            &m.url_schemes,
-            &old_m.file_associations_registered,
-            &install_manifest.file_associations_registered,
-        );
+    if let Err(e) = write_install_manifest(&install_manifest) {
+        tx.rollback();
+        INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Err(e);
     }
 
-    register_full_installation(
-        &options,
-        authoritative.as_ref(),
-        report.bytes_extracted,
-    )?;
-
-    // Run declarative post-install hooks if configured
-    if let Some(ref m) = authoritative {
-        for cert in &m.certificates {
-            crate::certs::install_certificate_file(
-                &target_dir,
-                &cert.path,
-                &cert.store,
-                &cert.scope,
-                cert.sha256_thumbprint.as_deref(),
-            )?;
-        }
-        if let Some(ref hooks) = m.hooks {
-            run_declarative_hooks(&hooks.post_install, &target_dir)?;
-        }
+    // 10. Clean up stale files from prior version ONLY after everything succeeded, then commit transaction
+    if let Some(ref old_m) = old_install_manifest {
+        cleanup_stale_upgrade_files(&target_dir, old_m, &report.files);
     }
+    tx.commit();
 
     if let Ok(mut guard) = LAST_INSTALLED_DIR.lock() {
         *guard = Some(target_dir);
     }
     INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
 
-    // 10. Complete
+    // 11. Complete
     on_progress(InstallProgress {
         stage: "finished".into(),
         current_file: String::new(),
@@ -633,22 +870,8 @@ where
     Ok(())
 }
 
-fn has_reparse_ancestor(root: &Path, target: &Path) -> bool {
-    let mut curr = Some(target);
-    while let Some(p) = curr {
-        if p.exists() && crate::uninstaller::is_reparse_point(p) {
-            return true;
-        }
-        if p == root {
-            break;
-        }
-        curr = p.parent();
-    }
-    false
-}
-
 #[cfg(target_os = "windows")]
-fn is_allowed_hook_registry_key(normalized_lower_key: &str) -> bool {
+pub fn is_allowed_hook_registry_key(normalized_lower_key: &str) -> bool {
     if !normalized_lower_key.starts_with("software\\")
         || normalized_lower_key.len() <= 9
         || normalized_lower_key.contains("..")
@@ -679,111 +902,202 @@ fn is_allowed_hook_registry_key(normalized_lower_key: &str) -> bool {
         .any(|frag| normalized_lower_key.contains(frag))
 }
 
-fn run_declarative_hooks(actions: &[HookAction], install_dir: &Path) -> Result<(), String> {
-    if crate::uninstaller::is_reparse_point(install_dir) {
-        return Err("Refusing to run hooks inside a symlink/junction directory.".to_string());
-    }
+#[derive(Default)]
+pub struct HookExecutionReport {
+    pub installed_certificates: Vec<InstalledCertificateEntry>,
+    pub created_files: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
 
-    for action in actions {
-        match action {
-            HookAction::CopyFile { from, to } => {
-                if let (Some(clean_from), Some(clean_to)) = (
-                    crate::extractor::sanitize_archive_entry_path(from),
-                    crate::extractor::sanitize_archive_entry_path(to),
-                ) {
-                    let src = install_dir.join(clean_from);
-                    let dst = install_dir.join(clean_to);
-                    if src.exists()
-                        && src.is_file()
-                        && !has_reparse_ancestor(install_dir, &src)
-                        && !has_reparse_ancestor(install_dir, &dst)
-                    {
-                        if let Some(p) = dst.parent() {
-                            let _ = fs::create_dir_all(p);
-                        }
-                        let _ = fs::copy(&src, &dst);
-                    }
-                }
+fn execute_single_hook(
+    action: &HookAction,
+    install_dir: &Path,
+    report: &mut HookExecutionReport,
+) -> Result<(), String> {
+    match action {
+        HookAction::CopyFile { from, to, .. } => {
+            let clean_from = sanitize_archive_entry_path(from)
+                .ok_or_else(|| format!("HOOK_ERROR: Invalid CopyFile source path '{}'.", from))?;
+            let clean_to = sanitize_archive_entry_path(to)
+                .ok_or_else(|| format!("HOOK_ERROR: Invalid CopyFile target path '{}'.", to))?;
+            let src = install_dir.join(clean_from);
+            let dst = install_dir.join(clean_to);
+            if !src.exists() || !src.is_file() {
+                return Err(format!(
+                    "HOOK_ERROR: CopyFile source {:?} does not exist.",
+                    src
+                ));
             }
-            HookAction::RunBundledExe {
-                relative_path,
-                args,
-            } => {
-                if let Some(clean_rel) =
-                    crate::extractor::sanitize_archive_entry_path(relative_path)
-                {
-                    let exe = install_dir.join(clean_rel);
-                    if exe.exists()
-                        && exe.is_file()
-                        && exe.starts_with(install_dir)
-                        && !has_reparse_ancestor(install_dir, &exe)
-                    {
-                        let _ = std::process::Command::new(&exe)
-                            .args(args)
-                            .current_dir(install_dir)
-                            .status();
-                    }
-                }
+            verify_path_contained_no_reparse(install_dir, &src)?;
+            if has_reparse_ancestor(install_dir, &dst) {
+                return Err(format!(
+                    "SECURITY: CopyFile target {:?} traverses a reparse point.",
+                    dst
+                ));
             }
-            HookAction::WriteRegistry {
-                hive,
-                key,
-                name,
-                value,
-            } => {
-                #[cfg(target_os = "windows")]
-                {
-                    use winreg::enums::*;
-                    use winreg::RegKey;
-                    let normalized_key: String = key
-                        .replace('/', "\\")
-                        .split('\\')
-                        .filter(|seg| !seg.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\\");
-                    let lower_key = normalized_key.to_ascii_lowercase();
-                    if is_allowed_hook_registry_key(&lower_key) {
-                        let (root, target_subkey) = if crate::registry::is_dry_run() {
-                            let rest = normalized_key.get(9..).unwrap_or("");
-                            (
-                                RegKey::predef(HKEY_CURRENT_USER),
-                                format!(r"Software\tci-sandbox\{}", rest),
-                            )
-                        } else {
-                            let root = if hive.eq_ignore_ascii_case("HKLM") {
-                                RegKey::predef(HKEY_LOCAL_MACHINE)
-                            } else {
-                                RegKey::predef(HKEY_CURRENT_USER)
-                            };
-                            (root, normalized_key)
-                        };
-                        if let Ok((sub, _)) = root.create_subkey(&target_subkey) {
-                            let _ = sub.set_value(name, value);
-                        }
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = (hive, key, name, value);
-                }
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)
+                    .map_err(|e| format!("HOOK_ERROR: Failed creating directory {:?}: {}", p, e))?;
             }
-            HookAction::InstallCertificate {
+            verify_path_contained_no_reparse(install_dir, &dst)?;
+            fs::copy(&src, &dst)
+                .map_err(|e| format!("HOOK_ERROR: Failed copying {:?} to {:?}: {}", src, dst, e))?;
+            if !dst.exists() {
+                return Err(format!("HOOK_ERROR: CopyFile output {:?} missing after copy.", dst));
+            }
+            report.created_files.push(dst);
+            Ok(())
+        }
+        HookAction::RunBundledExe {
+            relative_path,
+            args,
+            expected_exit_codes,
+            ..
+        } => {
+            let clean_rel = sanitize_archive_entry_path(relative_path).ok_or_else(|| {
+                format!(
+                    "HOOK_ERROR: Invalid RunBundledExe relative path '{}'.",
+                    relative_path
+                )
+            })?;
+            let exe = install_dir.join(clean_rel);
+            if !exe.exists() || !exe.is_file() {
+                return Err(format!(
+                    "HOOK_ERROR: Bundled executable {:?} does not exist.",
+                    exe
+                ));
+            }
+            verify_path_contained_no_reparse(install_dir, &exe)?;
+            let status = std::process::Command::new(&exe)
+                .args(args)
+                .current_dir(install_dir)
+                .status()
+                .map_err(|e| format!("HOOK_ERROR: Failed executing {:?}: {}", exe, e))?;
+
+            let allowed_codes = expected_exit_codes.as_deref().unwrap_or(&[0]);
+            let code = status.code().unwrap_or(-1);
+            if !allowed_codes.contains(&code) {
+                return Err(format!(
+                    "HOOK_ERROR: Bundled executable {:?} exited with unexpected code {} (expected {:?}).",
+                    exe, code, allowed_codes
+                ));
+            }
+            Ok(())
+        }
+        HookAction::WriteRegistry {
+            hive,
+            key,
+            name,
+            value,
+            ..
+        } => {
+            #[cfg(target_os = "windows")]
+            {
+                use winreg::enums::*;
+                use winreg::RegKey;
+                let normalized_key: String = key
+                    .replace('/', "\\")
+                    .split('\\')
+                    .filter(|seg| !seg.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\\");
+                let lower_key = normalized_key.to_ascii_lowercase();
+                if !is_allowed_hook_registry_key(&lower_key) {
+                    return Err(format!(
+                        "SECURITY: Disallowed WriteRegistry hook key '{}'.",
+                        key
+                    ));
+                }
+
+                let (root, target_subkey) = if is_dry_run() {
+                    let rest = normalized_key.get(9..).unwrap_or("");
+                    (
+                        RegKey::predef(HKEY_CURRENT_USER),
+                        format!(r"Software\tci-sandbox\{}", rest),
+                    )
+                } else {
+                    let root = if hive.eq_ignore_ascii_case("HKLM") {
+                        RegKey::predef(HKEY_LOCAL_MACHINE)
+                    } else {
+                        RegKey::predef(HKEY_CURRENT_USER)
+                    };
+                    (root, normalized_key)
+                };
+
+                let (sub, _) = root.create_subkey(&target_subkey).map_err(|e| {
+                    format!(
+                        "HOOK_ERROR: Failed creating registry key '{}': {}",
+                        target_subkey, e
+                    )
+                })?;
+                sub.set_value(name, value).map_err(|e| {
+                    format!(
+                        "HOOK_ERROR: Failed writing registry value '{}' in '{}': {}",
+                        name, target_subkey, e
+                    )
+                })?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (hive, key, name, value);
+            }
+            Ok(())
+        }
+        HookAction::InstallCertificate {
+            relative_path,
+            store,
+            scope,
+            sha256_thumbprint,
+            remove_on_uninstall,
+            allow_root_ca,
+            ..
+        } => {
+            let entry = install_certificate_file_with_policy(
+                install_dir,
                 relative_path,
                 store,
                 scope,
-                sha256_thumbprint,
-            } => {
-                crate::certs::install_certificate_file(
-                    install_dir,
-                    relative_path,
-                    store,
-                    scope,
-                    sha256_thumbprint.as_deref(),
-                )?;
+                sha256_thumbprint.as_deref(),
+                *remove_on_uninstall,
+                *allow_root_ca,
+            )?;
+            report.installed_certificates.push(entry);
+            Ok(())
+        }
+    }
+}
+
+fn hook_error_policy(action: &HookAction) -> HookErrorPolicy {
+    match action {
+        HookAction::WriteRegistry { on_error, .. }
+        | HookAction::CopyFile { on_error, .. }
+        | HookAction::RunBundledExe { on_error, .. }
+        | HookAction::InstallCertificate { on_error, .. } => *on_error,
+    }
+}
+
+pub fn run_declarative_hooks(
+    actions: &[HookAction],
+    install_dir: &Path,
+) -> Result<HookExecutionReport, String> {
+    if is_reparse_point(install_dir) {
+        return Err("Refusing to run hooks inside a symlink/junction directory.".to_string());
+    }
+
+    let mut report = HookExecutionReport::default();
+
+    for action in actions {
+        if let Err(err) = execute_single_hook(action, install_dir, &mut report) {
+            match hook_error_policy(action) {
+                HookErrorPolicy::Required => return Err(err),
+                HookErrorPolicy::BestEffort => {
+                    report.warnings.push(err);
+                }
             }
         }
     }
-    Ok(())
+
+    Ok(report)
 }
 
 #[tauri::command]
@@ -793,62 +1107,32 @@ pub fn cancel_installation() -> Result<(), String> {
 }
 
 /// Launches the installed application executable.
-/// Security: resolves the executable path from the authoritative manifest and verified install directory,
-/// never executing arbitrary paths from untrusted IPC callers.
+/// Security (`TCI-15`): resolves the executable path ONLY from verified installation state
+/// (`LAST_INSTALLED_DIR` or ownership-verified registry install dir) + authoritative manifest,
+/// completely ignoring untrusted executable paths from frontend IPC.
 #[tauri::command]
-pub fn launch_installed_app(executable_path: Option<String>) -> Result<(), String> {
-    let manifest = get_authoritative_manifest();
-    let last_dir = LAST_INSTALLED_DIR.lock().ok().and_then(|g| g.clone());
+pub fn launch_installed_app(_executable_path: Option<String>) -> Result<(), String> {
+    let manifest = get_authoritative_manifest().ok_or_else(|| {
+        "ACCESS_DENIED: Cannot launch application without an authoritative manifest.".to_string()
+    })?;
 
-    let resolved_path: PathBuf = if let (Some(ref m), Some(ref dir)) = (&manifest, &last_dir) {
-        dir.join(&m.executable_name)
-    } else if let Some(ref m) = manifest {
-        let existing =
-            check_existing_installation_with_name(&m.app_id, Some(&m.app_name));
-        if let Some(ex) = existing {
-            PathBuf::from(ex.install_path).join(&m.executable_name)
-        } else if let Some(raw) = executable_path {
-            let candidate = PathBuf::from(&raw);
-            if candidate
-                .file_name()
-                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(&m.executable_name))
-                .unwrap_or(false)
-            {
-                candidate
-            } else {
-                return Err(
-                    "ACCESS_DENIED: Refusing to launch executable not matching application manifest."
-                        .to_string(),
-                );
-            }
-        } else {
-            return Err("No installed application path found to launch.".to_string());
-        }
-    } else if let Some(raw) = executable_path {
-        let candidate = PathBuf::from(&raw);
-        if let Some(ref dir) = last_dir {
-            if !candidate.starts_with(dir) {
-                return Err(
-                    "ACCESS_DENIED: Executable path is outside the installation directory."
-                        .to_string(),
-                );
-            }
-        }
-        candidate
-    } else {
-        return Err("No executable path available to launch.".to_string());
-    };
+    let install_dir = resolve_authoritative_process_dir(Some(&manifest))
+        .ok_or_else(|| "ACCESS_DENIED: No verified installation directory found to launch.".to_string())?;
 
-    if !resolved_path.exists() {
+    let resolved_path = install_dir.join(&manifest.executable_name);
+    verify_path_contained_no_reparse(&install_dir, &resolved_path)?;
+
+    if !resolved_path.exists() || !resolved_path.is_file() {
         return Err(format!("Executable does not exist at {:?}", resolved_path));
     }
 
-    let parent_dir = resolved_path.parent().unwrap_or(Path::new(""));
     let mut cmd = std::process::Command::new(&resolved_path);
-    cmd.current_dir(parent_dir);
+    cmd.current_dir(&install_dir);
 
-    let onboarding_file = parent_dir.join(".tci").join("onboarding.json");
-    if onboarding_file.exists() {
+    let onboarding_file = install_dir.join(".tci").join("onboarding.json");
+    if onboarding_file.exists()
+        && verify_path_contained_no_reparse(&install_dir, &onboarding_file).is_ok()
+    {
         cmd.arg(format!(
             "--tci-onboarding={}",
             onboarding_file.to_string_lossy()
@@ -896,7 +1180,7 @@ pub async fn start_uninstallation(
             &manifest.app_name,
             &manifest.executable_name,
         ) {
-            let _ = run_declarative_hooks(&hooks.pre_uninstall, &dir);
+            run_declarative_hooks(&hooks.pre_uninstall, &dir)?;
         }
     }
 

@@ -10,6 +10,8 @@ export interface TciCertificateConfig {
     store?: 'Root' | 'TrustedPublisher' | 'CA' | 'My';
     scope?: 'currentUser' | 'localMachine';
     sha256Thumbprint?: string;
+    removeOnUninstall?: boolean;
+    allowRootCa?: boolean;
 }
 export interface TciUserConfig {
     template?: string;
@@ -52,6 +54,9 @@ export interface TciUserConfig {
         timestampUrl?: string;
         pfxPath?: string;
         passwordEnv?: string;
+        ed25519PrivateKeyPath?: string;
+        ed25519PrivateKeyEnv?: string;
+        ed25519PublicKeyHex?: string;
     };
     output?: string;
     arch?: Array<'x64' | 'arm64' | 'x86'>;
@@ -88,6 +93,9 @@ export interface AppConfig {
     timestampUrl?: string;
     signPfxPath?: string;
     signPasswordEnv?: string;
+    ed25519PrivateKeyPath?: string;
+    ed25519PrivateKeyEnv?: string;
+    ed25519PublicKeyHex?: string;
     createUpdaterArtifacts: boolean;
 }
 export type PackageManager = 'bun' | 'npm' | 'pnpm' | 'yarn';

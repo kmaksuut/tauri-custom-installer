@@ -69,7 +69,7 @@ function createProgram() {
         .action(check_1.runCheck);
     program
         .command('cert [action] [target]')
-        .description('Inspect, generate, or verify Windows certificates and SFX Authenticode layouts (check | generate | verify)')
+        .description('Inspect, generate, or verify Windows certificates and SFX V3 Ed25519 layouts (check | generate | keygen | verify)')
         .option('--out-dir <dir>', 'Output directory for generated dev certificate', './certs')
         .option('--subject <cn>', 'Subject Common Name for generated dev certificate', 'Tauri Custom Installer Dev')
         .option('--store <store>', 'Target Windows certificate store snippet (Root | TrustedPublisher | CA | My)', 'TrustedPublisher')

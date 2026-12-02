@@ -28,6 +28,8 @@ interface StagedCertificateInfo {
   store: string;
   scope: string;
   sha256Thumbprint: string;
+  removeOnUninstall: boolean;
+  allowRootCa: boolean;
 }
 
 function resolveCargoTargetDir(cargoDir: string): string {
@@ -72,7 +74,8 @@ function stageApplicationPayload(
   appConfig: AppConfig,
   releaseDir: string | null,
   stageDir: string,
-  targetTriple: string
+  targetTriple: string,
+  isRelease = true
 ): {
   totalUncompressedBytes: number;
   stagedFiles: StagedFileInfo[];
@@ -183,6 +186,11 @@ function stageApplicationPayload(
     const configuredThumbprint = cert.sha256Thumbprint
       ? cert.sha256Thumbprint.replace(/[\s:]/g, '').toLowerCase()
       : '';
+    if (isRelease && !configuredThumbprint) {
+      throw new Error(
+        `Certificate ${cert.path} is missing required 'sha256Thumbprint' pin in tci.config.json. Run 'tci cert check ${cert.path}' to inspect its SHA-256 thumbprint.`
+      );
+    }
     if (configuredThumbprint && configuredThumbprint !== parsedCert.sha256Thumbprint) {
       throw new Error(
         `Certificate SHA-256 thumbprint mismatch for ${cert.path}: config=${configuredThumbprint}, actual=${parsedCert.sha256Thumbprint}`
@@ -195,6 +203,8 @@ function stageApplicationPayload(
       store: cert.store || 'TrustedPublisher',
       scope: cert.scope || 'currentUser',
       sha256Thumbprint: configuredThumbprint || parsedCert.sha256Thumbprint,
+      removeOnUninstall: Boolean(cert.removeOnUninstall),
+      allowRootCa: Boolean(cert.allowRootCa),
     });
   }
 
@@ -315,7 +325,8 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     appConfig,
     releaseDir,
     stageDir,
-    targetTriple
+    targetTriple,
+    isRelease
   );
 
   if (options.dryRun) {
@@ -431,6 +442,18 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     certificates: stagedCertificates,
   };
 
+  let signingPrivateKeyPem: string | undefined;
+  const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
+  if (process.env[envKeyName]?.trim()) {
+    signingPrivateKeyPem = process.env[envKeyName]!.trim();
+  } else if (appConfig.ed25519PrivateKeyPath) {
+    const resolvedKeyPath = path.resolve(cwd, appConfig.ed25519PrivateKeyPath);
+    if (!fs.existsSync(resolvedKeyPath)) {
+      throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
+    }
+    signingPrivateKeyPem = fs.readFileSync(resolvedKeyPath, 'utf8');
+  }
+
   const sfxResult = buildSfxExecutable({
     runtimeExePath,
     uiZipPath: uiZipBytes > 0 ? uiZipPath : null,
@@ -438,6 +461,7 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     manifest: embeddedManifest,
     outputExePath: finalSetupPath,
     armor: shouldArmorAndObfuscate,
+    signingPrivateKeyPem,
   });
 
   if (compatSetupPath !== finalSetupPath) {
@@ -501,7 +525,13 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     `${pc.cyan('│')} ${pc.bold('UI Bundle Size:')}   ${(sfxResult.uiBytes / 1024).toFixed(1)} KB`
   );
   console.log(
-    `${pc.cyan('│')} ${pc.bold('SFX Protection:')}   ${sfxResult.isV2Armored ? 'V2 SHA-256 CTR + UI Obfuscation' : 'V1 Plaintext'}`
+    `${pc.cyan('│')} ${pc.bold('SFX Protection:')}   ${
+      sfxResult.isV3Signed
+        ? 'V3 Ed25519 Signed + V3 CTR Armor + UI Obfuscation'
+        : sfxResult.isV2Armored
+          ? 'V2 SHA-256 CTR + UI Obfuscation'
+          : 'V1 Plaintext'
+    }`
   );
   if (stagedCertificates.length > 0) {
     console.log(

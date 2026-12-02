@@ -61,8 +61,9 @@ const DIRECTIVE_STRINGS = new Set([
   'use server',
 ]);
 
-const HTML_GUARD_SCRIPT =
-  '<script data-tci-guard="1">(function(){try{document.addEventListener("contextmenu",function(e){e.preventDefault();},{capture:true});document.addEventListener("keydown",function(e){var k=(e.key||"").toUpperCase();var c=e.ctrlKey||e.metaKey;if(k==="F12"||(c&&e.shiftKey&&(k==="I"||k==="J"||k==="C"))||(c&&k==="U")){e.preventDefault();e.stopPropagation();}},{capture:true});}catch(_){}})();</script>';
+const GUARD_SCRIPT_FILENAME = 'tci-guard.js';
+const GUARD_SCRIPT_CODE = `(function(){try{document.addEventListener("contextmenu",function(e){e.preventDefault();},{capture:true});document.addEventListener("keydown",function(e){var k=(e.key||"").toUpperCase();var c=e.ctrlKey||e.metaKey;if(k==="F12"||(c&&e.shiftKey&&(k==="I"||k==="J"||k==="C"))||(c&&k==="U")){e.preventDefault();e.stopPropagation();}},{capture:true});}catch(_){}})();\n`;
+const HTML_GUARD_TAG = `<script src="./${GUARD_SCRIPT_FILENAME}" data-tci-guard="1"></script>`;
 
 function isIdentChar(ch: string): boolean {
   const code = ch.charCodeAt(0);
@@ -399,6 +400,7 @@ export function obfuscateUiBundleDirectory(
 
   const baseSeed = options.seedHex || crypto.randomBytes(16).toString('hex');
   const allFiles = collectFiles(distDir);
+  let hasHtmlFiles = false;
 
   for (const filePath of allFiles) {
     const lower = filePath.toLowerCase();
@@ -412,6 +414,9 @@ export function obfuscateUiBundleDirectory(
     }
 
     if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
+      if (path.basename(filePath) === GUARD_SCRIPT_FILENAME) {
+        continue;
+      }
       const original = fs.readFileSync(filePath, 'utf8');
       result.bytesBefore += Buffer.byteLength(original, 'utf8');
 
@@ -442,20 +447,27 @@ export function obfuscateUiBundleDirectory(
     }
 
     if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+      hasHtmlFiles = true;
       const original = fs.readFileSync(filePath, 'utf8');
       result.bytesBefore += Buffer.byteLength(original, 'utf8');
       let updated = original.replace(/<!--[\s\S]*?-->/g, '');
       if (!updated.includes('data-tci-guard="1"')) {
         if (updated.includes('</head>')) {
-          updated = updated.replace('</head>', `${HTML_GUARD_SCRIPT}\n</head>`);
+          updated = updated.replace('</head>', `${HTML_GUARD_TAG}\n</head>`);
         } else {
-          updated = `${HTML_GUARD_SCRIPT}\n${updated}`;
+          updated = `${HTML_GUARD_TAG}\n${updated}`;
         }
       }
       fs.writeFileSync(filePath, updated, 'utf8');
       result.filesProcessed++;
       result.bytesAfter += Buffer.byteLength(updated, 'utf8');
     }
+  }
+
+  if (hasHtmlFiles) {
+    const guardPath = path.join(distDir, GUARD_SCRIPT_FILENAME);
+    fs.writeFileSync(guardPath, GUARD_SCRIPT_CODE, 'utf8');
+    result.bytesAfter += Buffer.byteLength(GUARD_SCRIPT_CODE, 'utf8');
   }
 
   return result;

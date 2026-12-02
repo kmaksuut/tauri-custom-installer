@@ -105,7 +105,7 @@ function getCliPackageVersion() {
     catch {
         // ignore
     }
-    return '0.2.0';
+    return '0.3.0';
 }
 function findDirUpwards(startDir, subPath) {
     let curr = node_path_1.default.resolve(startDir);

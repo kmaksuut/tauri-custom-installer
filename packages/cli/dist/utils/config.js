@@ -55,6 +55,9 @@ function detectAppConfig(cwd = process.cwd()) {
     let timestampUrl;
     let signPfxPath;
     let signPasswordEnv;
+    let ed25519PrivateKeyPath;
+    let ed25519PrivateKeyEnv;
+    let ed25519PublicKeyHex;
     let certificates = [];
     let createUpdaterArtifacts = false;
     let installMode = 'perUser';
@@ -199,6 +202,15 @@ function detectAppConfig(cwd = process.cwd()) {
         signPfxPath = userConfig.sign.pfxPath;
     if (userConfig.sign?.passwordEnv)
         signPasswordEnv = userConfig.sign.passwordEnv;
+    if (userConfig.sign?.ed25519PrivateKeyPath) {
+        ed25519PrivateKeyPath = userConfig.sign.ed25519PrivateKeyPath;
+    }
+    if (userConfig.sign?.ed25519PrivateKeyEnv) {
+        ed25519PrivateKeyEnv = userConfig.sign.ed25519PrivateKeyEnv;
+    }
+    if (userConfig.sign?.ed25519PublicKeyHex) {
+        ed25519PublicKeyHex = userConfig.sign.ed25519PublicKeyHex;
+    }
     if (Array.isArray(userConfig.certificates)) {
         certificates = userConfig.certificates.filter((c) => Boolean(c && c.path));
     }
@@ -252,6 +264,9 @@ function detectAppConfig(cwd = process.cwd()) {
         timestampUrl,
         signPfxPath,
         signPasswordEnv,
+        ed25519PrivateKeyPath,
+        ed25519PrivateKeyEnv,
+        ed25519PublicKeyHex,
         createUpdaterArtifacts,
     };
 }

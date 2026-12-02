@@ -2,8 +2,9 @@ use std::fs;
 use std::path::Path;
 use sha2::{Digest, Sha256};
 use crate::extractor::sanitize_archive_entry_path;
+use crate::models::InstalledCertificateEntry;
 use crate::registry::is_dry_run;
-use crate::uninstaller::is_reparse_point;
+use crate::safe_fs::{is_reparse_point, verify_path_contained_no_reparse};
 
 const ALLOWED_STORES: [&str; 4] = ["Root", "TrustedPublisher", "CA", "My"];
 
@@ -19,6 +20,24 @@ pub fn normalize_allowed_store(store: &str) -> Result<&'static str, String> {
         "SECURITY: Unsupported certificate store '{}'. Allowed stores: Root, TrustedPublisher, CA, My.",
         store
     ))
+}
+
+/// Normalizes and validates certificate store scope.
+pub fn normalize_allowed_scope(scope: &str) -> Result<&'static str, String> {
+    let trimmed = scope.trim();
+    if trimmed.eq_ignore_ascii_case("currentUser") || trimmed.eq_ignore_ascii_case("perUser") {
+        Ok("currentUser")
+    } else if trimmed.eq_ignore_ascii_case("localMachine")
+        || trimmed.eq_ignore_ascii_case("perMachine")
+        || trimmed.eq_ignore_ascii_case("machine")
+    {
+        Ok("localMachine")
+    } else {
+        Err(format!(
+            "SECURITY: Unsupported certificate scope '{}'. Allowed scopes: currentUser, localMachine.",
+            scope
+        ))
+    }
 }
 
 fn decode_base64_clean(input: &str) -> Result<Vec<u8>, String> {
@@ -98,8 +117,7 @@ pub fn compute_cert_sha256_hex(der_bytes: &[u8]) -> String {
     hex
 }
 
-/// Verifies that the certificate's SHA-256 digest matches the expected pinned thumbprint.
-pub fn verify_cert_thumbprint(der_bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+pub fn normalize_sha256_thumbprint(expected_hex: &str) -> Result<String, String> {
     let normalized_expected: String = expected_hex
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != ':')
@@ -113,7 +131,12 @@ pub fn verify_cert_thumbprint(der_bytes: &[u8], expected_hex: &str) -> Result<()
                 .to_string(),
         );
     }
+    Ok(normalized_expected)
+}
 
+/// Verifies that the certificate's SHA-256 digest matches the expected pinned thumbprint.
+pub fn verify_cert_thumbprint(der_bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let normalized_expected = normalize_sha256_thumbprint(expected_hex)?;
     let actual = compute_cert_sha256_hex(der_bytes);
     if actual != normalized_expected {
         return Err(format!(
@@ -124,31 +147,39 @@ pub fn verify_cert_thumbprint(der_bytes: &[u8], expected_hex: &str) -> Result<()
     Ok(())
 }
 
-fn has_reparse_between(root: &Path, target: &Path) -> bool {
-    let mut curr = Some(target);
-    while let Some(p) = curr {
-        if p.exists() && is_reparse_point(p) {
-            return true;
-        }
-        if p == root {
-            break;
-        }
-        curr = p.parent();
-    }
-    false
-}
-
-/// Installs a bundled X.509 certificate (`.cer` / `.crt`, DER or PEM) into the Windows certificate store
-/// using native Win32 CryptoAPI (`CertOpenStore` + `CertAddEncodedCertificateToStore`) without shelling out.
-pub fn install_certificate_file(
+/// Installs a bundled X.509 certificate with mandatory SHA-256 thumbprint pinning and Root CA policy enforcement.
+/// Returns lifecycle tracking metadata (`InstalledCertificateEntry`) for uninstall/rollback.
+pub fn install_certificate_file_with_policy(
     install_dir: &Path,
     relative_path: &str,
     store_name: &str,
     scope: &str,
     expected_sha256: Option<&str>,
-) -> Result<(), String> {
+    remove_on_uninstall: bool,
+    allow_root_ca: bool,
+) -> Result<InstalledCertificateEntry, String> {
     if is_reparse_point(install_dir) {
-        return Err("SECURITY: Refusing certificate installation inside a symlink/junction directory.".to_string());
+        return Err(
+            "SECURITY: Refusing certificate installation inside a symlink/junction directory."
+                .to_string(),
+        );
+    }
+
+    let pinned_raw = expected_sha256
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "MISSING_THUMBPRINT: Certificate installation requires a pinned 64-character SHA-256 thumbprint."
+                .to_string()
+        })?;
+
+    let canonical_store = normalize_allowed_store(store_name)?;
+    let canonical_scope = normalize_allowed_scope(scope)?;
+    if canonical_store == "Root" && !allow_root_ca {
+        return Err(
+            "SECURITY: Installing into the Windows 'Root' store requires explicit allowRootCa=true in the signed manifest."
+                .to_string(),
+        );
     }
 
     let clean_rel = sanitize_archive_entry_path(relative_path).ok_or_else(|| {
@@ -164,49 +195,134 @@ pub fn install_certificate_file(
             clean_rel.display()
         ));
     }
-    if has_reparse_between(install_dir, &cert_path) {
-        return Err("SECURITY: Certificate path traverses a symlink/reparse point.".to_string());
-    }
+    verify_path_contained_no_reparse(install_dir, &cert_path)?;
 
-    let canonical_store = normalize_allowed_store(store_name)?;
     let raw = fs::read(&cert_path)
         .map_err(|e| format!("Failed reading certificate file {:?}: {}", cert_path, e))?;
     let der = parse_certificate_bytes(&raw)?;
-
-    if let Some(expected) = expected_sha256 {
-        let trimmed = expected.trim();
-        if !trimmed.is_empty() {
-            verify_cert_thumbprint(&der, trimmed)?;
-        }
-    }
+    let normalized_pin = normalize_sha256_thumbprint(pinned_raw)?;
+    verify_cert_thumbprint(&der, &normalized_pin)?;
 
     if is_dry_run() {
-        return Ok(());
+        return Ok(InstalledCertificateEntry {
+            sha256_thumbprint: normalized_pin,
+            store: canonical_store.to_string(),
+            scope: canonical_scope.to_string(),
+            added_by_tci: false,
+            remove_on_uninstall,
+        });
     }
 
-    install_der_to_windows_store(&der, canonical_store, scope)
+    let added_by_tci = install_der_to_windows_store(&der, &normalized_pin, canonical_store, canonical_scope)?;
+
+    Ok(InstalledCertificateEntry {
+        sha256_thumbprint: normalized_pin,
+        store: canonical_store.to_string(),
+        scope: canonical_scope.to_string(),
+        added_by_tci,
+        remove_on_uninstall,
+    })
+}
+
+/// Installs a bundled X.509 certificate (`.cer` / `.crt`, DER or PEM) into the Windows certificate store
+/// using native Win32 CryptoAPI (`CertOpenStore` + `CertAddEncodedCertificateToStore`) without shelling out.
+/// Requires a pinned SHA-256 thumbprint (`MISSING_THUMBPRINT` if omitted).
+pub fn install_certificate_file(
+    install_dir: &Path,
+    relative_path: &str,
+    store_name: &str,
+    scope: &str,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    install_certificate_file_with_policy(
+        install_dir,
+        relative_path,
+        store_name,
+        scope,
+        expected_sha256,
+        false,
+        true,
+    )
+    .map(|_| ())
+}
+
+/// Removes a previously installed certificate matching `expected_sha256` from the specified Windows store/scope.
+/// Returns `Ok(true)` if a matching certificate was found and deleted.
+pub fn remove_certificate_by_thumbprint(
+    expected_sha256: &str,
+    store_name: &str,
+    scope: &str,
+) -> Result<bool, String> {
+    let canonical_store = normalize_allowed_store(store_name)?;
+    let canonical_scope = normalize_allowed_scope(scope)?;
+    let normalized_pin = normalize_sha256_thumbprint(expected_sha256)?;
+
+    if is_dry_run() {
+        return Ok(false);
+    }
+
+    remove_cert_from_windows_store(&normalized_pin, canonical_store, canonical_scope)
 }
 
 #[cfg(target_os = "windows")]
-fn install_der_to_windows_store(der: &[u8], store_name: &str, scope: &str) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::GetLastError;
+fn store_location_id(scope: &str) -> u32 {
     use windows_sys::Win32::Security::Cryptography::{
-        CertAddEncodedCertificateToStore, CertCloseStore, CertOpenStore,
-        CERT_STORE_ADD_REPLACE_EXISTING, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
         CERT_SYSTEM_STORE_CURRENT_USER_ID, CERT_SYSTEM_STORE_LOCAL_MACHINE_ID,
-        CERT_SYSTEM_STORE_LOCATION_SHIFT, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
-
-    let wide_store: Vec<u16> = store_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let location_id = if scope.eq_ignore_ascii_case("localMachine")
+    if scope.eq_ignore_ascii_case("localMachine")
         || scope.eq_ignore_ascii_case("perMachine")
         || scope.eq_ignore_ascii_case("machine")
     {
         CERT_SYSTEM_STORE_LOCAL_MACHINE_ID
     } else {
         CERT_SYSTEM_STORE_CURRENT_USER_ID
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn store_contains_sha256(
+    h_store: windows_sys::Win32::Security::Cryptography::HCERTSTORE,
+    expected_sha256: &str,
+) -> bool {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertEnumCertificatesInStore, CertFreeCertificateContext, CERT_CONTEXT,
+    };
+    unsafe {
+        let mut ctx: *const CERT_CONTEXT = std::ptr::null();
+        loop {
+            ctx = CertEnumCertificatesInStore(h_store, ctx);
+            if ctx.is_null() {
+                break;
+            }
+            let der_slice = std::slice::from_raw_parts(
+                (*ctx).pbCertEncoded,
+                (*ctx).cbCertEncoded as usize,
+            );
+            if compute_cert_sha256_hex(der_slice) == expected_sha256 {
+                CertFreeCertificateContext(ctx);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn install_der_to_windows_store(
+    der: &[u8],
+    normalized_sha256: &str,
+    store_name: &str,
+    scope: &str,
+) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertAddEncodedCertificateToStore, CertCloseStore, CertOpenStore,
+        CERT_STORE_ADD_REPLACE_EXISTING, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
+        CERT_SYSTEM_STORE_LOCATION_SHIFT, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
 
+    let wide_store: Vec<u16> = store_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let location_id = store_location_id(scope);
     let flags = (location_id << CERT_SYSTEM_STORE_LOCATION_SHIFT) | CERT_STORE_OPEN_EXISTING_FLAG;
     let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
 
@@ -226,6 +342,8 @@ fn install_der_to_windows_store(der: &[u8], store_name: &str, scope: &str) -> Re
             ));
         }
 
+        let already_existed = store_contains_sha256(h_store, normalized_sha256);
+
         let ok = CertAddEncodedCertificateToStore(
             h_store,
             encoding,
@@ -243,12 +361,92 @@ fn install_der_to_windows_store(der: &[u8], store_name: &str, scope: &str) -> Re
                 store_name, err
             ));
         }
-    }
 
-    Ok(())
+        Ok(!already_existed)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn install_der_to_windows_store(_der: &[u8], _store_name: &str, _scope: &str) -> Result<(), String> {
-    Ok(())
+fn install_der_to_windows_store(
+    _der: &[u8],
+    _normalized_sha256: &str,
+    _store_name: &str,
+    _scope: &str,
+) -> Result<bool, String> {
+    Ok(true)
+}
+
+#[cfg(target_os = "windows")]
+fn remove_cert_from_windows_store(
+    normalized_sha256: &str,
+    store_name: &str,
+    scope: &str,
+) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertDeleteCertificateFromStore, CertEnumCertificatesInStore, CertOpenStore,
+        CERT_CONTEXT, CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W,
+        CERT_SYSTEM_STORE_LOCATION_SHIFT, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+
+    let wide_store: Vec<u16> = store_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let location_id = store_location_id(scope);
+    let flags = (location_id << CERT_SYSTEM_STORE_LOCATION_SHIFT) | CERT_STORE_OPEN_EXISTING_FLAG;
+    let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+
+    unsafe {
+        let h_store = CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            encoding,
+            0,
+            flags,
+            wide_store.as_ptr() as *const core::ffi::c_void,
+        );
+        if h_store.is_null() {
+            let err = GetLastError();
+            return Err(format!(
+                "WIN32_CERT_ERROR: Failed to open certificate store '{}' (scope '{}', Win32 error {}).",
+                store_name, scope, err
+            ));
+        }
+
+        let mut deleted = false;
+        let mut ctx: *const CERT_CONTEXT = std::ptr::null();
+        loop {
+            ctx = CertEnumCertificatesInStore(h_store, ctx);
+            if ctx.is_null() {
+                break;
+            }
+            let der_slice = std::slice::from_raw_parts(
+                (*ctx).pbCertEncoded,
+                (*ctx).cbCertEncoded as usize,
+            );
+            if compute_cert_sha256_hex(der_slice) == normalized_sha256 {
+                // Note: CertDeleteCertificateFromStore always frees `ctx`, so never call CertFreeCertificateContext afterward.
+                let ok = CertDeleteCertificateFromStore(ctx);
+                if ok == 0 {
+                    let err = GetLastError();
+                    CertCloseStore(h_store, 0);
+                    return Err(format!(
+                        "WIN32_CERT_ERROR: Failed to delete certificate from store '{}' (Win32 error {}).",
+                        store_name, err
+                    ));
+                }
+                deleted = true;
+                break;
+            }
+        }
+
+        CertCloseStore(h_store, 0);
+        Ok(deleted)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn remove_cert_from_windows_store(
+    _normalized_sha256: &str,
+    _store_name: &str,
+    _scope: &str,
+) -> Result<bool, String> {
+    Ok(false)
 }

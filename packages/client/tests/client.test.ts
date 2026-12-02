@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it } from 'bun:test';
 import {
   createInstallerStore,
   getTranslations,
+  InstallerApi,
   isRtlLocale,
   MockInstallerDriver,
+  parseStructuredError,
   resolveLocale,
 } from '../src/index';
 
@@ -93,5 +95,13 @@ describe('Client SDK & Reactive Store', () => {
     expect(getTranslations('tr-TR').installNowButton).toBe('Şimdi Kur');
     expect(isRtlLocale('ar-SA')).toBe(true);
     expect(isRtlLocale('en-US')).toBe(false);
+  });
+
+  it('parses new v0.3.0 structured security & elevation error codes and supports requestElevation in mock mode', async () => {
+    const elev = parseStructuredError('ELEVATION_REQUIRED: Administrator privileges are required.');
+    expect(elev.code).toBe('ELEVATION_REQUIRED');
+    const thumb = parseStructuredError('MISSING_THUMBPRINT: Pinned SHA-256 required.');
+    expect(thumb.code).toBe('MISSING_THUMBPRINT');
+    await expect(InstallerApi.requestElevation()).resolves.toBeUndefined();
   });
 });

@@ -58,6 +58,20 @@ jobs:
 
 ---
 
+## Publishing `tauri-custom-installer` Releases to GitHub & npmjs.com
+
+This repository ships `.github/workflows/release.yml` which automates:
+1. Tag (`vX.Y.Z`) vs `package.json` / `Cargo.toml` / `packages/runtime/tauri.conf.json` version parity checks
+2. Rust (`cargo test`), Client SDK, CLI, and Orchestrator security audits
+3. Building `tci-runtime-x64.exe`, `.tgz` tarballs, `SHA256SUMS.txt`, and creating the GitHub Release
+4. Publishing `@tauri-custom-installer/client`, `@tauri-custom-installer/cli`, and `tauri-custom-installer` to `npmjs.com` (via `NPM_TOKEN` secret or npm Trusted Publishing OIDC with `id-token: write`)
+
+### Dry-Run Before Tagging
+
+Run the `Release` workflow manually via **Actions → Release → Run workflow** with `dry_run: true` to validate `npm publish --dry-run --access public` and preview release assets before pushing a `v*` tag.
+
+---
+
 ## Cross-Compilation & Signing
 
 ### Code Signing on Windows

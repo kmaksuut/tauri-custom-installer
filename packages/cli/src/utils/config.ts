@@ -14,6 +14,8 @@ export interface TciCertificateConfig {
   store?: 'Root' | 'TrustedPublisher' | 'CA' | 'My';
   scope?: 'currentUser' | 'localMachine';
   sha256Thumbprint?: string;
+  removeOnUninstall?: boolean;
+  allowRootCa?: boolean;
 }
 
 export interface TciUserConfig {
@@ -57,6 +59,9 @@ export interface TciUserConfig {
     timestampUrl?: string;
     pfxPath?: string;
     passwordEnv?: string;
+    ed25519PrivateKeyPath?: string;
+    ed25519PrivateKeyEnv?: string;
+    ed25519PublicKeyHex?: string;
   };
   output?: string;
   arch?: Array<'x64' | 'arm64' | 'x86'>;
@@ -97,6 +102,9 @@ export interface AppConfig {
   timestampUrl?: string;
   signPfxPath?: string;
   signPasswordEnv?: string;
+  ed25519PrivateKeyPath?: string;
+  ed25519PrivateKeyEnv?: string;
+  ed25519PublicKeyHex?: string;
   createUpdaterArtifacts: boolean;
 }
 
@@ -145,6 +153,9 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   let timestampUrl: string | undefined;
   let signPfxPath: string | undefined;
   let signPasswordEnv: string | undefined;
+  let ed25519PrivateKeyPath: string | undefined;
+  let ed25519PrivateKeyEnv: string | undefined;
+  let ed25519PublicKeyHex: string | undefined;
   let certificates: TciCertificateConfig[] = [];
   let createUpdaterArtifacts = false;
   let installMode: 'perUser' | 'perMachine' | 'both' = 'perUser';
@@ -274,6 +285,15 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   if (userConfig.sign?.timestampUrl) timestampUrl = userConfig.sign.timestampUrl;
   if (userConfig.sign?.pfxPath) signPfxPath = userConfig.sign.pfxPath;
   if (userConfig.sign?.passwordEnv) signPasswordEnv = userConfig.sign.passwordEnv;
+  if (userConfig.sign?.ed25519PrivateKeyPath) {
+    ed25519PrivateKeyPath = userConfig.sign.ed25519PrivateKeyPath;
+  }
+  if (userConfig.sign?.ed25519PrivateKeyEnv) {
+    ed25519PrivateKeyEnv = userConfig.sign.ed25519PrivateKeyEnv;
+  }
+  if (userConfig.sign?.ed25519PublicKeyHex) {
+    ed25519PublicKeyHex = userConfig.sign.ed25519PublicKeyHex;
+  }
   if (Array.isArray(userConfig.certificates)) {
     certificates = userConfig.certificates.filter((c) => Boolean(c && c.path));
   }
@@ -330,6 +350,9 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
     timestampUrl,
     signPfxPath,
     signPasswordEnv,
+    ed25519PrivateKeyPath,
+    ed25519PrivateKeyEnv,
+    ed25519PublicKeyHex,
     createUpdaterArtifacts,
   };
 }

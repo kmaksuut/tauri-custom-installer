@@ -54,6 +54,14 @@ pub struct ComponentDef {
     pub files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum HookErrorPolicy {
+    #[default]
+    Required,
+    BestEffort,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CertificateConfig {
@@ -64,6 +72,10 @@ pub struct CertificateConfig {
     pub scope: String,
     #[serde(default, alias = "sha256_thumbprint")]
     pub sha256_thumbprint: Option<String>,
+    #[serde(default, alias = "remove_on_uninstall")]
+    pub remove_on_uninstall: bool,
+    #[serde(default, alias = "allow_root_ca")]
+    pub allow_root_ca: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,17 +87,25 @@ pub enum HookAction {
         key: String,
         name: String,
         value: String,
+        #[serde(default)]
+        on_error: HookErrorPolicy,
     },
     #[serde(rename_all = "camelCase")]
     CopyFile {
         from: String,
         to: String,
+        #[serde(default)]
+        on_error: HookErrorPolicy,
     },
     #[serde(rename_all = "camelCase")]
     RunBundledExe {
         relative_path: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default)]
+        expected_exit_codes: Option<Vec<i32>>,
+        #[serde(default)]
+        on_error: HookErrorPolicy,
     },
     #[serde(rename_all = "camelCase")]
     InstallCertificate {
@@ -96,6 +116,12 @@ pub enum HookAction {
         scope: String,
         #[serde(default, alias = "sha256_thumbprint")]
         sha256_thumbprint: Option<String>,
+        #[serde(default, alias = "remove_on_uninstall")]
+        remove_on_uninstall: bool,
+        #[serde(default, alias = "allow_root_ca")]
+        allow_root_ca: bool,
+        #[serde(default)]
+        on_error: HookErrorPolicy,
     },
 }
 
@@ -221,6 +247,45 @@ pub struct InstalledFileEntry {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct InstalledCertificateEntry {
+    pub sha256_thumbprint: String,
+    pub store: String,
+    pub scope: String,
+    pub added_by_tci: bool,
+    pub remove_on_uninstall: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileAssociationSnapshot {
+    pub ext: String,
+    pub prog_id: String,
+    pub previous_default: Option<String>,
+    pub previous_content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UrlSchemeSnapshot {
+    pub scheme: String,
+    pub created_by_tci: bool,
+    pub previous_default: Option<String>,
+    pub previous_command: Option<String>,
+    pub previous_icon: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegistrySnapshot {
+    pub install_scope: String,
+    pub file_associations: Vec<FileAssociationSnapshot>,
+    pub url_schemes: Vec<UrlSchemeSnapshot>,
+    pub previous_run_value: Option<String>,
+    pub added_to_path: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InstallManifest {
     pub app_id: String,
     pub app_name: String,
@@ -240,6 +305,8 @@ pub struct InstallManifest {
     pub create_desktop_shortcut: bool,
     pub create_start_menu_shortcut: bool,
     pub auto_launch_on_startup: bool,
+    pub installed_certificates: Vec<InstalledCertificateEntry>,
+    pub registry_snapshot: Option<RegistrySnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

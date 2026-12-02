@@ -16,6 +16,15 @@ export interface ComponentDef {
   files: string[];
 }
 
+export interface CertificateEntry {
+  path: string;
+  store: 'Root' | 'TrustedPublisher' | 'CA' | 'My' | string;
+  scope: 'currentUser' | 'localMachine' | string;
+  sha256Thumbprint?: string;
+  removeOnUninstall?: boolean;
+  allowRootCa?: boolean;
+}
+
 export interface AppManifest {
   appName: string;
   appId: string;
@@ -43,6 +52,7 @@ export interface AppManifest {
   helpUrl?: string | null;
   updateUrl?: string | null;
   addToPath: boolean;
+  certificates?: CertificateEntry[];
 }
 
 export type InstallAction = 'install' | 'upgrade' | 'repair' | 'downgrade';
@@ -76,6 +86,12 @@ export type ErrorCode =
   | 'CANCELLED'
   | 'DOWNGRADE_BLOCKED'
   | 'APP_RUNNING'
+  | 'ELEVATION_REQUIRED'
+  | 'ELEVATION_CANCELLED'
+  | 'MISSING_THUMBPRINT'
+  | 'INVALID_THUMBPRINT'
+  | 'UNVERIFIED_TARGET'
+  | 'SECURITY'
   | 'WEBVIEW2'
   | 'INTERNAL_ERROR';
 

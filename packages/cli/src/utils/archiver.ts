@@ -1,6 +1,8 @@
 import archiver from 'archiver';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable, type Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 
 export interface ArchiveResult {
@@ -9,6 +11,8 @@ export interface ArchiveResult {
   fileCount: number;
   uncompressedBytes: number;
 }
+
+const STREAM_ZSTD_SYNC_FALLBACK_MAX_BYTES = 256 * 1024 * 1024;
 
 function collectFilesSorted(
   rootDir: string,
@@ -69,6 +73,46 @@ function createUstarHeader(relPath: string, size: number): Buffer {
   return header;
 }
 
+/**
+ * Creates a streaming USTAR Readable that reads files in 256 KB chunks with O(1) memory footprint.
+ */
+export function createStreamingTarStream(sourceDir: string): {
+  stream: Readable;
+  fileCount: number;
+  uncompressedBytes: number;
+} {
+  const files = collectFilesSorted(sourceDir);
+  let uncompressedBytes = 0;
+  for (const f of files) {
+    uncompressedBytes += f.size;
+  }
+
+  async function* generateTarBlocks(): AsyncGenerator<Buffer> {
+    for (const file of files) {
+      yield createUstarHeader(file.relPath, file.size);
+      let written = 0;
+      const rs = fs.createReadStream(file.fullPath, { highWaterMark: 256 * 1024 });
+      for await (const chunk of rs) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        written += buf.length;
+        yield buf;
+      }
+      const rem = written % 512;
+      if (rem !== 0) {
+        yield Buffer.alloc(512 - rem, 0);
+      }
+    }
+    // End-of-archive marker (two 512-byte zero blocks)
+    yield Buffer.alloc(1024, 0);
+  }
+
+  return {
+    stream: Readable.from(generateTarBlocks()),
+    fileCount: files.length,
+    uncompressedBytes,
+  };
+}
+
 export function buildTarBuffer(sourceDir: string): {
   tarBuffer: Buffer;
   fileCount: number;
@@ -89,7 +133,6 @@ export function buildTarBuffer(sourceDir: string): {
     }
   }
 
-  // End-of-archive marker (two 512-byte zero blocks)
   chunks.push(Buffer.alloc(1024, 0));
 
   return {
@@ -118,18 +161,24 @@ export async function createPayloadArchiveDetailed(
     fs.mkdirSync(parentDir, { recursive: true });
   }
 
+  const createZstdCompress = (
+    zlib as unknown as {
+      createZstdCompress?: () => Transform;
+    }
+  ).createZstdCompress;
+
   const zstdCompressSync = (
     zlib as unknown as {
       zstdCompressSync?: (buf: Buffer) => Buffer;
     }
   ).zstdCompressSync;
 
-  if (preferZstd && typeof zstdCompressSync === 'function') {
-    const { tarBuffer, fileCount, uncompressedBytes } = buildTarBuffer(sourceDir);
-    const compressed = zstdCompressSync(tarBuffer);
-    fs.writeFileSync(outputFile, compressed);
+  if (preferZstd && typeof createZstdCompress === 'function') {
+    const { stream, fileCount, uncompressedBytes } = createStreamingTarStream(sourceDir);
+    await pipeline(stream, createZstdCompress(), fs.createWriteStream(outputFile));
+    const compressedBytes = fs.statSync(outputFile).size;
     return {
-      compressedBytes: compressed.length,
+      compressedBytes,
       format: 'tar.zst',
       fileCount,
       uncompressedBytes,
@@ -140,6 +189,26 @@ export async function createPayloadArchiveDetailed(
   let uncompressedBytes = 0;
   for (const f of files) {
     uncompressedBytes += f.size;
+  }
+
+  if (
+    preferZstd &&
+    typeof zstdCompressSync === 'function' &&
+    uncompressedBytes <= STREAM_ZSTD_SYNC_FALLBACK_MAX_BYTES
+  ) {
+    const { stream, fileCount } = createStreamingTarStream(sourceDir);
+    const tarChunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      tarChunks.push(chunk as Buffer);
+    }
+    const compressed = zstdCompressSync(Buffer.concat(tarChunks));
+    fs.writeFileSync(outputFile, compressed);
+    return {
+      compressedBytes: compressed.length,
+      format: 'tar.zst',
+      fileCount,
+      uncompressedBytes,
+    };
   }
 
   const compressedBytes = await createZipArchive(sourceDir, outputFile);

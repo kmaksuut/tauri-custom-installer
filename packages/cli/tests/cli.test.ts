@@ -6,9 +6,14 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { generateDevCertificate, parseCertificateFile } from '../src/commands/cert';
 import { syncAppIconsToInstaller } from '../src/commands/build';
 import { runClean } from '../src/commands/clean';
-import { splitCommandLine } from '../src/utils/exec';
+import { splitCommandLine, escapeCmdBatchArg } from '../src/utils/exec';
+import { createPayloadArchiveDetailed } from '../src/utils/archiver';
 import { obfuscateUiBundleDirectory } from '../src/utils/obfuscator';
-import { buildSfxExecutable, inspectSfxExecutable } from '../src/utils/sfx';
+import {
+  buildSfxExecutable,
+  generateEd25519Keypair,
+  inspectSfxExecutable,
+} from '../src/utils/sfx';
 
 const tempDirs: string[] = [];
 
@@ -68,7 +73,10 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
 
     const obfHtml = fs.readFileSync(htmlPath, 'utf8');
     expect(obfHtml).toContain('data-tci-guard="1"');
+    expect(obfHtml).toContain('src="./tci-guard.js"');
+    expect(obfHtml).not.toContain('<script data-tci-guard="1">(');
     expect(obfHtml).not.toContain('<!-- secret -->');
+    expect(fs.existsSync(path.join(uiDir, 'tci-guard.js'))).toBe(true);
 
     const loaded = await import(pathToFileURL(jsPath).href);
     expect(loaded.getGreeting()).toBe('SuperSecretInstallerTitle OK');
@@ -174,5 +182,71 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
       'NEW_CUSTOM_APP_ICON_DATA'
     );
     expect(fs.readFileSync(path.join(installerIconsDir, '32x32.png'), 'utf8')).toBe('PNG32');
+  });
+
+  it('builds and verifies SFX V3 Ed25519-signed executables and detects tampering', () => {
+    const workDir = makeTempDir('tci-cli-v3-');
+    const runtimePath = path.join(workDir, 'tci-runtime.exe');
+    const uiZipPath = path.join(workDir, 'ui.zip');
+    const payloadPath = path.join(workDir, 'payload.tar.zst');
+    const outExePath = path.join(workDir, 'SignedSetup.exe');
+
+    fs.writeFileSync(runtimePath, Buffer.from('MZ_RUNTIME_V3_STUB_BYTES'));
+    fs.writeFileSync(uiZipPath, Buffer.from('PK_UI_V3_ARCHIVE'));
+    fs.writeFileSync(payloadPath, Buffer.from('ZSTD_PAYLOAD_V3'));
+
+    const kp = generateEd25519Keypair();
+    const res = buildSfxExecutable({
+      runtimeExePath: runtimePath,
+      uiZipPath,
+      payloadPath,
+      manifest: { appName: 'SignedApp', version: '0.3.0' },
+      outputExePath: outExePath,
+      signingPrivateKeyPem: kp.privateKeyPem,
+    });
+
+    expect(res.formatVersion).toBe(3);
+    expect(res.isV3Signed).toBe(true);
+    expect(res.ed25519PubkeyHex).toBe(kp.publicKeyHex);
+
+    const inspected = inspectSfxExecutable(outExePath);
+    expect(inspected.hasFooter).toBe(true);
+    expect(inspected.formatVersion).toBe(3);
+    expect(inspected.isV3Signed).toBe(true);
+    expect(inspected.signatureValid).toBe(true);
+    expect(inspected.runtimeDigestValid).toBe(true);
+
+    // Flip 1 byte in runtime stub -> signatureValid must become false
+    const buf = fs.readFileSync(outExePath);
+    buf[2] ^= 0xff;
+    fs.writeFileSync(outExePath, buf);
+    const tampered = inspectSfxExecutable(outExePath);
+    expect(tampered.signatureValid).toBe(false);
+    expect(tampered.runtimeDigestValid).toBe(false);
+  });
+
+  it('streams payload archives via createPayloadArchiveDetailed without OOM', async () => {
+    const srcDir = makeTempDir('tci-cli-stream-src-');
+    const outDir = makeTempDir('tci-cli-stream-out-');
+    fs.mkdirSync(path.join(srcDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'app.exe'), Buffer.alloc(4096, 0x41));
+    fs.writeFileSync(path.join(srcDir, 'sub', 'data.bin'), Buffer.alloc(8192, 0x42));
+
+    const archiveOut = path.join(outDir, 'payload.tar.zst');
+    const res = await createPayloadArchiveDetailed(srcDir, archiveOut, true);
+    expect(res.fileCount).toBe(2);
+    expect(res.uncompressedBytes).toBe(4096 + 8192);
+    expect(fs.existsSync(archiveOut)).toBe(true);
+    expect(res.compressedBytes).toBeGreaterThan(0);
+  });
+
+  it('escapes Windows batch metacharacters safely in escapeCmdBatchArg', () => {
+    expect(escapeCmdBatchArg('plain')).toBe('plain');
+    const escaped = escapeCmdBatchArg('C:\\App & (Test)\\run!%1^.exe');
+    expect(escaped).toContain('^&');
+    expect(escaped).toContain('^(');
+    expect(escaped).toContain('^)');
+    expect(escaped).toContain('^!');
+    expect(escaped).toContain('^%');
   });
 });

@@ -6,7 +6,9 @@ pub mod footer;
 pub mod models;
 pub mod process;
 pub mod registry;
+pub mod safe_fs;
 pub mod shortcuts;
+pub mod transaction;
 pub mod uninstaller;
 
 use std::fs::OpenOptions;
@@ -449,7 +451,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
                                 .header("Content-Type", guess_mime_type(target_name))
                                 .header(
                                     "Content-Security-Policy",
-                                    "default-src 'self' tci: http://tci.localhost ipc: http://ipc.localhost; img-src 'self' data: blob: tci: http://tci.localhost; media-src 'self' data: blob: tci: http://tci.localhost; font-src 'self' data: tci: http://tci.localhost; style-src 'self' 'unsafe-inline' tci: http://tci.localhost; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' tci: http://tci.localhost; worker-src 'self' blob: tci: http://tci.localhost; connect-src 'self' data: blob: tci: http://tci.localhost ipc: http://ipc.localhost",
+                                    "default-src 'self' tci: http://tci.localhost ipc: http://ipc.localhost; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob: tci: http://tci.localhost; media-src 'self' data: blob: tci: http://tci.localhost; font-src 'self' data: tci: http://tci.localhost; style-src 'self' 'unsafe-inline' tci: http://tci.localhost; script-src 'self' 'wasm-unsafe-eval' tci: http://tci.localhost; worker-src 'self' blob: tci: http://tci.localhost; connect-src 'self' data: blob: tci: http://tci.localhost ipc: http://ipc.localhost",
                                 )
                                 .body(body)
                                 .unwrap();
@@ -481,6 +483,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             commands::select_folder,
             commands::check_running,
             commands::kill_running,
+            commands::request_elevation,
             commands::start_installation,
             commands::cancel_installation,
             commands::launch_installed_app,

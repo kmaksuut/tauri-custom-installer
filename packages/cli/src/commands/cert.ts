@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
 import { tryExecOutput } from '../utils/exec';
-import { inspectSfxExecutable } from '../utils/sfx';
+import { generateEd25519Keypair, inspectSfxExecutable } from '../utils/sfx';
 
 export interface CertCommandOptions {
   outDir?: string;
@@ -257,6 +257,37 @@ export async function runCert(
     return;
   }
 
+  if (mode === 'keygen') {
+    const outDir = path.resolve(process.cwd(), options.outDir || './certs');
+    fs.mkdirSync(outDir, { recursive: true });
+    const kp = generateEd25519Keypair();
+    const keyPath = path.join(outDir, 'tci-signing.key.pem');
+    const pubPath = path.join(outDir, 'tci-signing.pub.hex');
+    fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
+
+    console.log(pc.green('\n✔ Ed25519 SFX V3 publisher signing keypair generated:\n'));
+    console.log(`  Private Key (.pem): ${pc.yellow(keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
+    console.log(`  Public Key (.hex):  ${pc.cyan(pubPath)}`);
+    console.log(`  Ed25519 Pubkey Hex: ${pc.white(kp.publicKeyHex)}`);
+    console.log(pc.cyan('\nRuntime pinning & build configuration:\n'));
+    console.log(`  TCI_TRUSTED_PUBKEY_HEX=${kp.publicKeyHex}`);
+    console.log(
+      JSON.stringify(
+        {
+          sign: {
+            ed25519PrivateKeyPath: path.relative(process.cwd(), keyPath).replace(/\\/g, '/'),
+            ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
+            ed25519PublicKeyHex: kp.publicKeyHex,
+          },
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
   if (mode === 'verify') {
     if (!target) {
       console.error(pc.red('❌ Missing executable path. Usage: tci cert verify <setup.exe>'));
@@ -271,13 +302,37 @@ export async function runCert(
     console.log(pc.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absExe}\n`));
     console.log(`  File Size:            ${info.fileSizeBytes} bytes`);
     console.log(
-      `  TCI SFX Footer:       ${info.hasFooter ? pc.green(info.isV2Armored ? 'VALID (V2 Armored)' : 'VALID (V1)') : pc.red('NOT FOUND')}`
+      `  TCI SFX Footer:       ${
+        info.hasFooter
+          ? pc.green(
+              info.isV3Signed
+                ? 'VALID (V3 Ed25519 Signed + Armored)'
+                : info.isV2Armored
+                  ? 'VALID (V2 Armored)'
+                  : 'VALID (V1)'
+            )
+          : pc.red('NOT FOUND')
+      }`
     );
     if (info.hasFooter) {
+      console.log(`  Format Version:       V${info.formatVersion}`);
       console.log(`  Footer Offset:        ${info.footerOffset}`);
       console.log(`  Authenticode Trailer: ${info.hasAuthenticodeTrailer ? pc.green('PRESENT (coexistence valid)') : pc.yellow('Not detected (unsigned)')}`);
+      if (info.isV3Signed) {
+        console.log(
+          `  Ed25519 Signature:    ${info.signatureValid ? pc.green('VALID') : pc.red('INVALID')}`
+        );
+        console.log(
+          `  Runtime SHA-256:      ${info.runtimeDigestValid ? pc.green('MATCH') : pc.red('MISMATCH')} (${info.runtimeSha256Hex})`
+        );
+        console.log(`  Signer Public Key:    ${info.ed25519PubkeyHex}`);
+        console.log(`  Manifest SHA-256:     ${info.manifestSha256Hex}`);
+      }
       console.log(`  Payload SHA-256:      ${info.payloadSha256Hex}`);
       console.log(`  UI Archive SHA-256:   ${info.uiSha256Hex}`);
+      if (info.isV3Signed && !info.signatureValid) {
+        process.exit(1);
+      }
     } else {
       process.exit(1);
     }
@@ -309,6 +364,6 @@ export async function runCert(
     return;
   }
 
-  console.error(pc.red(`❌ Unknown cert subcommand '${action}'. Use: check, generate, or verify.`));
+  console.error(pc.red(`❌ Unknown cert subcommand '${action}'. Use: check, generate, keygen, or verify.`));
   process.exit(1);
 }

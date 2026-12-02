@@ -48,7 +48,7 @@ function resolveHostTargetTriple(archOverride) {
     }
     return 'x86_64-pc-windows-msvc';
 }
-function stageApplicationPayload(cwd, appConfig, releaseDir, stageDir, targetTriple) {
+function stageApplicationPayload(cwd, appConfig, releaseDir, stageDir, targetTriple, isRelease = true) {
     if (node_fs_1.default.existsSync(stageDir)) {
         node_fs_1.default.rmSync(stageDir, { recursive: true, force: true });
     }
@@ -151,6 +151,9 @@ function stageApplicationPayload(cwd, appConfig, releaseDir, stageDir, targetTri
         const configuredThumbprint = cert.sha256Thumbprint
             ? cert.sha256Thumbprint.replace(/[\s:]/g, '').toLowerCase()
             : '';
+        if (isRelease && !configuredThumbprint) {
+            throw new Error(`Certificate ${cert.path} is missing required 'sha256Thumbprint' pin in tci.config.json. Run 'tci cert check ${cert.path}' to inspect its SHA-256 thumbprint.`);
+        }
         if (configuredThumbprint && configuredThumbprint !== parsedCert.sha256Thumbprint) {
             throw new Error(`Certificate SHA-256 thumbprint mismatch for ${cert.path}: config=${configuredThumbprint}, actual=${parsedCert.sha256Thumbprint}`);
         }
@@ -161,6 +164,8 @@ function stageApplicationPayload(cwd, appConfig, releaseDir, stageDir, targetTri
             store: cert.store || 'TrustedPublisher',
             scope: cert.scope || 'currentUser',
             sha256Thumbprint: configuredThumbprint || parsedCert.sha256Thumbprint,
+            removeOnUninstall: Boolean(cert.removeOnUninstall),
+            allowRootCa: Boolean(cert.allowRootCa),
         });
     }
     // 6. If running in --skip-app-build demo mode and no binary exists yet, create a valid demo stub
@@ -255,7 +260,7 @@ async function runBuild(options) {
         }
     }
     const stageDir = node_path_1.default.join(installerDir, '.payload_staging');
-    const { totalUncompressedBytes, stagedFiles, stagedCertificates } = stageApplicationPayload(cwd, appConfig, releaseDir, stageDir, targetTriple);
+    const { totalUncompressedBytes, stagedFiles, stagedCertificates } = stageApplicationPayload(cwd, appConfig, releaseDir, stageDir, targetTriple, isRelease);
     if (options.dryRun) {
         console.log(picocolors_1.default.cyan(`\n📋 Dry-Run Payload File Manifest (${stagedFiles.length} files):`));
         for (const f of stagedFiles) {
@@ -334,6 +339,18 @@ async function runBuild(options) {
         addToPath: appConfig.addToPath,
         certificates: stagedCertificates,
     };
+    let signingPrivateKeyPem;
+    const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
+    if (process.env[envKeyName]?.trim()) {
+        signingPrivateKeyPem = process.env[envKeyName].trim();
+    }
+    else if (appConfig.ed25519PrivateKeyPath) {
+        const resolvedKeyPath = node_path_1.default.resolve(cwd, appConfig.ed25519PrivateKeyPath);
+        if (!node_fs_1.default.existsSync(resolvedKeyPath)) {
+            throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
+        }
+        signingPrivateKeyPem = node_fs_1.default.readFileSync(resolvedKeyPath, 'utf8');
+    }
     const sfxResult = (0, sfx_1.buildSfxExecutable)({
         runtimeExePath,
         uiZipPath: uiZipBytes > 0 ? uiZipPath : null,
@@ -341,6 +358,7 @@ async function runBuild(options) {
         manifest: embeddedManifest,
         outputExePath: finalSetupPath,
         armor: shouldArmorAndObfuscate,
+        signingPrivateKeyPem,
     });
     if (compatSetupPath !== finalSetupPath) {
         node_fs_1.default.copyFileSync(finalSetupPath, compatSetupPath);
@@ -385,7 +403,11 @@ async function runBuild(options) {
     console.log(`${picocolors_1.default.cyan('│')} ${picocolors_1.default.bold('Output File:')}      ${picocolors_1.default.cyan(finalSetupPath)}`);
     console.log(`${picocolors_1.default.cyan('│')} ${picocolors_1.default.bold('Payload Size:')}     ${(archiveResult.uncompressedBytes / 1024).toFixed(1)} KB → ${(archiveResult.compressedBytes / 1024).toFixed(1)} KB (${ratio}%, ${archiveResult.format})`);
     console.log(`${picocolors_1.default.cyan('│')} ${picocolors_1.default.bold('UI Bundle Size:')}   ${(sfxResult.uiBytes / 1024).toFixed(1)} KB`);
-    console.log(`${picocolors_1.default.cyan('│')} ${picocolors_1.default.bold('SFX Protection:')}   ${sfxResult.isV2Armored ? 'V2 SHA-256 CTR + UI Obfuscation' : 'V1 Plaintext'}`);
+    console.log(`${picocolors_1.default.cyan('│')} ${picocolors_1.default.bold('SFX Protection:')}   ${sfxResult.isV3Signed
+        ? 'V3 Ed25519 Signed + V3 CTR Armor + UI Obfuscation'
+        : sfxResult.isV2Armored
+            ? 'V2 SHA-256 CTR + UI Obfuscation'
+            : 'V1 Plaintext'}`);
     if (stagedCertificates.length > 0) {
         console.log(`${picocolors_1.default.cyan('│')} ${picocolors_1.default.bold('Certificates:')}     ${stagedCertificates.length} thumbprint-pinned`);
     }

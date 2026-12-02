@@ -16,7 +16,7 @@ tauri-custom-installer/
 └── docs/            # Architecture, Integration, CI/CD, Registry specs
 ```
 
-## Single-File SFX Binary Layout (`TCI_SFX_V1` & `TCI_SFX_V2`)
+## Single-File SFX Binary Layout (`TCI_SFX_V1`, `TCI_SFX_V2` & `TCI_SFX_V3`)
 
 A compiled `-Setup.exe` installer contains every asset in a single portable PE executable:
 
@@ -24,13 +24,13 @@ A compiled `-Setup.exe` installer contains every asset in a single portable PE e
 +-------------------------------------------------------------------+
 | tci-runtime.exe (Prebuilt Tauri v2 Native Stub)                   |
 +-------------------------------------------------------------------+
-| ui.zip (Compiled HTML/JS/CSS bundle — V2: SHA-256 CTR armored)    |
+| ui.zip (Compiled HTML/JS/CSS bundle — V2/V3: SHA-256 CTR armored) |
 +-------------------------------------------------------------------+
 | payload (.tar.zst or .zip — Compressed Application Files)         |
 +-------------------------------------------------------------------+
-| manifest.json (Authoritative AppManifest — V2: SHA-256 CTR armored)|
+| manifest.json (Authoritative AppManifest — V3: Ed25519 signed)    |
 +-------------------------------------------------------------------+
-| TciFooter (136 bytes, "TCI_SFX_V1..." or "TCI_SFX_V2...")         |
+| TciFooter (360-byte V3 "TCI_SFX_V3..." or 136-byte V1/V2 footer)  |
 +-------------------------------------------------------------------+
 | [Optional] Authenticode PKCS#7 WIN_CERTIFICATE Signature Trailer  |
 +-------------------------------------------------------------------+
@@ -39,10 +39,10 @@ A compiled `-Setup.exe` installer contains every asset in a single portable PE e
 ### Key Runtime Design Details
 
 1. **O(1) Streaming Memory Footprint**: `SectionReader` (`packages/core/src/footer.rs`) opens a bounded window directly over the payload offset inside the running `.exe`, streaming multi-gigabyte archives without reading the entire payload into RAM.
-2. **Release V2 Cryptographic Armor**: During `tci build`, `ui.zip` and `manifest.json` can be armored (`armor: true` unless obfuscation/release protections are disabled). Keystream blocks derive from `SHA256("TCI_ARMOR_V2" || payload_sha256 || ui_sha256 || le_u64(runtime_size) || section_tag || le_u64(counter))`.
+2. **Release V3 Ed25519 Signed Manifest & CTR Armor**: `tci cert keygen` creates an Ed25519 publisher keypair. When `ed25519PrivateKeyPath` / `TCI_SIGNING_PRIVATE_KEY` is configured during `tci build`, both `TCI_SFX_V3_SETUP` and `TCI_SFX_V3_UNINST` transcripts are signed over `runtime_sha256`, `ui_sha256`, `payload_sha256`, `manifest_sha256`, and canonical contiguous section offsets/sizes.
 3. **Authenticode Coexistence**: `read_footer_from_path` searches backwards across trailing signature padding so Authenticode signatures added after packaging never break footer discovery.
-4. **Zero-Payload Uninstaller (`uninstall.exe`)**: On installation completion, `write_stripped_uninstaller` emits `<install_dir>\uninstall.exe` without the payload section and re-armors V2 UI/manifest sections cleanly under `payload_sha256 = [0; 32]`.
-5. **Custom `tci://` Protocol (`packages/core/src/lib.rs`)**: Serves UI bundle assets directly from the verified `ui.zip` buffer with `percent_decode_path` + `sanitize_archive_entry_path` guards and strict MIME mapping.
+4. **Zero-Payload Signed Uninstaller (`uninstall.exe`)**: On installation completion, `write_stripped_uninstaller` emits `<install_dir>\uninstall.exe` without the payload section while retaining V3 CTR armor and the pre-signed `TCI_SFX_V3_UNINST` Ed25519 signature.
+5. **Custom `tci://` Protocol (`packages/core/src/lib.rs`)**: Serves UI bundle assets directly from the verified `ui.zip` buffer with `percent_decode_path` + `sanitize_archive_entry_path` guards and strict CSP (`script-src 'self' 'wasm-unsafe-eval' tci: http://tci.localhost`, zero `'unsafe-inline'`).
 
 ## Native Windows Integrations (`packages/core`)
 

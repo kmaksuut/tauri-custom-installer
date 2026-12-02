@@ -15,10 +15,10 @@
     },
     "packages/cli": {
       "name": "@tauri-custom-installer/cli",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "bin": {
-        "tci": "./dist/index.js",
-        "tauri-custom-installer": "./dist/index.js",
+        "tci": "./bin/tci.js",
+        "tauri-custom-installer": "./bin/tci.js",
       },
       "dependencies": {
         "archiver": "^7.0.1",
@@ -33,7 +33,7 @@
     },
     "packages/client": {
       "name": "@tauri-custom-installer/client",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "devDependencies": {
         "@tauri-apps/api": "^2.0.0",
         "@types/react": "^19.0.8",
@@ -51,7 +51,7 @@
     },
     "templates/futuristic-3d": {
       "name": "tauri-custom-installer-template-futuristic-3d",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@tauri-apps/api": "^2.0.0",
         "@tauri-custom-installer/client": "file:../../packages/client",
@@ -77,7 +77,7 @@
     },
     "templates/react": {
       "name": "tauri-custom-installer-template-react",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@tauri-apps/api": "^2.0.0",
         "@tauri-custom-installer/client": "file:../../packages/client",
@@ -101,7 +101,7 @@
     },
     "templates/svelte": {
       "name": "tauri-custom-installer-template-svelte",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@tauri-apps/api": "^2.0.0",
         "@tauri-custom-installer/client": "file:../../packages/client",
@@ -115,7 +115,7 @@
     },
     "templates/vanilla": {
       "name": "tauri-custom-installer-template-vanilla",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@tauri-apps/api": "^2.0.0",
         "@tauri-custom-installer/client": "file:../../packages/client",
@@ -127,7 +127,7 @@
     },
     "templates/vue": {
       "name": "tauri-custom-installer-template-vue",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@tauri-apps/api": "^2.0.0",
         "@tauri-custom-installer/client": "file:../../packages/client",

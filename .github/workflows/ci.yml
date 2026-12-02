@@ -6,22 +6,53 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-rust:
-    name: Rust Core & Workspace Check
+    name: Rust Core, Clippy & Runtime Check
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run Core Integration Tests
+      - name: Run Core Integration & Security Audit Tests
         run: cargo test --package tauri-custom-installer-core
+      - name: Check Runtime Binary Target
+        run: cargo check --package tci-runtime
+      - name: Run Clippy Linter
+        run: cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings
+
+  security-audit:
+    name: Supply-Chain & Advisory Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Rust Cargo Security Audit
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: npm Production Advisory Check
+        run: npm audit --omit=dev --audit-level=high || true
 
   test-client-and-cli:
-    name: TypeScript Client SDK & CLI
+    name: TypeScript Client SDK, CLI & Orchestrator Audit
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - uses: oven-sh/setup-bun@v2
       - name: Build & Test Client SDK and CLI
         run: |
@@ -34,10 +65,16 @@ jobs:
           bun run build
           bun test
           cd ../..
-      - name: Run Orchestrator Audit
+      - name: Run Orchestrator Audits
         run: |
           node scripts/orchestrate.mjs audit
           node scripts/orchestrate.mjs audit:ui
+      - name: Verify npm Tarball Cleanliness
+        shell: pwsh
+        run: |
+          npm pack --dry-run --ignore-scripts
+          npm --prefix packages/client pack --dry-run --ignore-scripts
+          npm --prefix packages/cli pack --dry-run --ignore-scripts
 
   build-templates:
     name: Template Frontend Builds (React, Futuristic 3D, Svelte, Vue, Vanilla)

@@ -3,7 +3,7 @@
 Build fast, customizable, web-powered **Windows Self-Extracting (SFX) installers** for **Tauri v2** applications—without NSIS, Inno Setup, or WebView bootstrapper bloat.
 
 > [!NOTE]
-> `tauri-custom-installer` replaces legacy script-based installers with a compact Tauri v2 SFX runtime stub (`tci-runtime.exe`), streaming `.tar.zst` / `.zip` decompression, native Win32 OS integration (zero PowerShell/shell-outs), release UI obfuscation, SHA-256 CTR SFX V2 armoring, and browser-based hot-reload previewing.
+> `tauri-custom-installer` replaces legacy script-based installers with a compact Tauri v2 SFX runtime stub (`tci-runtime.exe`), streaming `.tar.zst` / `.zip` decompression, native Win32 OS integration (zero runtime PowerShell/shell-outs), strict-CSP release UI obfuscation, Ed25519-signed SFX V3 / SHA-256 CTR armoring, full-lifecycle transactional rollback, and browser-based hot-reload previewing.
 
 <p align="center">
   <img src="./assets/tci1.png" alt="Tauri Custom Installer Welcome Screen" width="48%" />
@@ -284,8 +284,9 @@ If your application requires target Windows machines to trust an internal CA, lo
 | `tci dev` | — | Launch browser HMR simulator or native sandboxed window (`--tauri`) |
 | `tci build` | — | Package single-file SFX V2 armored & signed Windows `-Setup.exe` |
 | `tci cert check` | — | Locate Windows SDK `signtool.exe` |
-| `tci cert generate` | — | Create local self-signed `.pfx` certificate for development |
-| `tci cert verify <file>` | — | Parse certificate and output pinned SHA-256 thumbprint |
+| `tci cert generate` | — | Create local self-signed `.pfx` / `.cer` certificate for development |
+| `tci cert keygen` | — | Generate Ed25519 publisher signing keypair for SFX V3 |
+| `tci cert verify <file>` | — | Inspect SFX V1/V2/V3 footer, Ed25519 signature, or certificate SHA-256 |
 | `tci winget` | — | Generate WinGet submission YAML manifests (`winget-pkgs`) |
 | `tci upgrade` | `update` | Synchronize client SDK and installer template to latest version |
 | `tci clean` | — | Clean intermediate staging artifacts (`.tci/`, `.payload_staging/`) |
@@ -329,7 +330,7 @@ If your application requires target Windows machines to trust an internal CA, lo
 - [`packages/client`](./packages/client/README.md) (`@tauri-custom-installer/client`): Framework-agnostic SDK (`InstallerApi`, `createInstallerStore`, simulator driver, RTL/i18n) + React/Svelte/Vue/Solid bindings.
 - [`packages/cli`](./packages/cli/README.md) (`@tauri-custom-installer/cli`): `tci` CLI for scaffolding, obfuscation, SFX V2 packaging, certificates, signing, and WinGet generation.
 - [`packages/runtime`](./packages/runtime/Cargo.toml) (`tci-runtime`): Minimal Tauri v2 runtime executable embedded at the head of Single-File SFX binaries.
-- [Architecture Deep-Dive](./docs/ARCHITECTURE.md) | [Integration Guide](./docs/INTEGRATION_GUIDE.md) | [Security Policy](./SECURITY.md) | [CI/CD Guide](./docs/CI_CD.md) | [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md)
+- [Architecture Deep-Dive](./docs/ARCHITECTURE.md) | [Integration Guide](./docs/INTEGRATION_GUIDE.md) | [Security Policy](./SECURITY.md) | [CI/CD Guide](./docs/CI_CD.md) | [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md) | [llms.txt](./llms.txt)
 
 ---
 

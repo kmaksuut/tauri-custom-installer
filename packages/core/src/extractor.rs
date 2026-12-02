@@ -11,6 +11,10 @@ use crate::footer::{
     read_appended_manifest, read_footer_from_current_exe, verify_section_sha256, SectionReader,
 };
 use crate::models::{AppManifest, InstallManifest, InstallProgress, InstalledFileEntry};
+use crate::safe_fs::{
+    atomic_write_file, is_reparse_point, safe_remove_empty_dir, safe_remove_file,
+    verify_path_contained_no_reparse,
+};
 
 static EMBEDDED_PAYLOAD: OnceLock<&'static [u8]> = OnceLock::new();
 static EMBEDDED_MANIFEST_JSON: OnceLock<&'static str> = OnceLock::new();
@@ -19,9 +23,18 @@ static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const MAX_SINGLE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GB per file
 const MAX_TOTAL_EXTRACTED_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GB total extracted payload
+const MAX_FILE_COUNT: usize = 50_000;
+const MAX_ENTRY_PATH_LEN: usize = 1024;
 
 #[inline]
-fn check_extraction_limits(file_size: u64, total_extracted: u64) -> Result<(), String> {
+fn check_extraction_limits(
+    file_size: u64,
+    total_extracted: u64,
+    file_count: usize,
+) -> Result<(), String> {
+    if file_count > MAX_FILE_COUNT {
+        return Err("Archive exceeds maximum safe file count limit (50,000 files).".to_string());
+    }
     if file_size > MAX_SINGLE_FILE_BYTES {
         return Err("Archive entry exceeds maximum safe single-file size limit (4 GB).".to_string());
     }
@@ -31,11 +44,69 @@ fn check_extraction_limits(file_size: u64, total_extracted: u64) -> Result<(), S
     Ok(())
 }
 
+/// Returns whether development manifest/payload fallbacks are compiled in (`debug_assertions`).
+pub fn is_dev_fallback_enabled() -> bool {
+    cfg!(debug_assertions)
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractionReport {
     pub bytes_extracted: u64,
     pub files: Vec<InstalledFileEntry>,
     pub directories: Vec<String>,
+}
+
+/// Holds a staged extraction transaction; rolls back automatically on drop unless `commit()` is called.
+pub struct StagedExtraction {
+    pub report: ExtractionReport,
+    target_dir: PathBuf,
+    backup_dir: PathBuf,
+    dir_existed_before: bool,
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+    backed_up_files: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl StagedExtraction {
+    pub fn commit(mut self) {
+        let _ = fs::remove_dir_all(&self.backup_dir);
+        self.committed = true;
+    }
+
+    pub fn rollback(mut self) {
+        self.rollback_inner();
+        self.committed = true;
+    }
+
+    fn rollback_inner(&mut self) {
+        for f in self.created_files.iter().rev() {
+            let _ = safe_remove_file(&self.target_dir, f);
+        }
+        for (backup_path, original_path) in self.backed_up_files.iter().rev() {
+            if backup_path.exists() {
+                if let Some(p) = original_path.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                let _ = fs::rename(backup_path, original_path);
+            }
+        }
+        let _ = fs::remove_dir_all(&self.backup_dir);
+        for d in self.created_dirs.iter().rev() {
+            let _ = safe_remove_empty_dir(&self.target_dir, d);
+        }
+        if !self.dir_existed_before {
+            let _ = fs::remove_dir(&self.target_dir);
+        }
+    }
+}
+
+impl Drop for StagedExtraction {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback_inner();
+        }
+    }
 }
 
 /// Registers static embedded payload bytes (legacy/ejected build mode)
@@ -49,31 +120,35 @@ pub fn set_embedded_manifest(json: &'static str) {
 }
 
 /// Resolves the authoritative `AppManifest` from:
-/// 1. Appended footer in the current executable (`[runtime][ui][payload][manifest][footer]`)
-/// 2. Embedded manifest registered via `set_embedded_manifest`
-/// 3. `.tci\manifest.json` beside `uninstall.exe` (when running in uninstall mode)
-/// 4. `TCI_MANIFEST_PATH` or `installer.config.json` in dev mode
+/// 1. Appended verified SFX footer in the current executable
+/// 2. `.tci\manifest.json` beside `uninstall.exe` (ONLY when running in uninstall mode)
+/// 3. Embedded manifest registered via `set_embedded_manifest`
+/// 4. (`debug_assertions` only) `TCI_MANIFEST_PATH` or cwd `tci.manifest.json` / `installer.config.json`
 pub fn get_authoritative_manifest() -> Option<AppManifest> {
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(m) = read_appended_manifest(&exe_path) {
             return Some(m);
         }
-        if let Some(parent) = exe_path.parent() {
-            let tci_manifest = parent.join(".tci").join("manifest.json");
-            if let Ok(bytes) = fs::read(&tci_manifest) {
-                if let Ok(im) = serde_json::from_slice::<InstallManifest>(&bytes) {
-                    return Some(AppManifest {
-                        app_name: im.app_name,
-                        app_id: im.app_id,
-                        version: im.version,
-                        publisher: im.publisher,
-                        executable_name: im.executable_name,
-                        install_mode: im.install_scope,
-                        default_install_dir: Some(im.install_dir),
-                        create_desktop_shortcut: im.create_desktop_shortcut,
-                        create_start_menu_shortcut: im.create_start_menu_shortcut,
-                        ..Default::default()
-                    });
+        if crate::commands::detect_uninstall_mode() {
+            if let Some(parent) = exe_path.parent() {
+                let tci_manifest = parent.join(".tci").join("manifest.json");
+                if verify_path_contained_no_reparse(parent, &tci_manifest).is_ok() {
+                    if let Ok(bytes) = fs::read(&tci_manifest) {
+                        if let Ok(im) = serde_json::from_slice::<InstallManifest>(&bytes) {
+                            return Some(AppManifest {
+                                app_name: im.app_name,
+                                app_id: im.app_id,
+                                version: im.version,
+                                publisher: im.publisher,
+                                executable_name: im.executable_name,
+                                install_mode: im.install_scope,
+                                default_install_dir: Some(im.install_dir),
+                                create_desktop_shortcut: im.create_desktop_shortcut,
+                                create_start_menu_shortcut: im.create_start_menu_shortcut,
+                                ..Default::default()
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -85,18 +160,25 @@ pub fn get_authoritative_manifest() -> Option<AppManifest> {
         }
     }
 
-    if let Ok(path) = std::env::var("TCI_MANIFEST_PATH") {
-        if let Ok(bytes) = fs::read(&path) {
-            if let Ok(m) = serde_json::from_slice::<AppManifest>(&bytes) {
-                return Some(m);
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(path) = std::env::var("TCI_MANIFEST_PATH") {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(m) = serde_json::from_slice::<AppManifest>(&bytes) {
+                    return Some(m);
+                }
             }
         }
-    }
 
-    for candidate in ["tci.manifest.json", "installer.config.json", "../installer.config.json"] {
-        if let Ok(bytes) = fs::read(candidate) {
-            if let Ok(m) = serde_json::from_slice::<AppManifest>(&bytes) {
-                return Some(m);
+        for candidate in [
+            "tci.manifest.json",
+            "installer.config.json",
+            "../installer.config.json",
+        ] {
+            if let Ok(bytes) = fs::read(candidate) {
+                if let Ok(m) = serde_json::from_slice::<AppManifest>(&bytes) {
+                    return Some(m);
+                }
             }
         }
     }
@@ -118,10 +200,17 @@ pub fn is_cancelled() -> bool {
 
 /// Validates and normalizes a relative path inside an archive.
 /// Rejects `..`, root paths, drive letters, NTFS Alternate Data Streams (`:`),
-/// and reserved Windows device names (`CON`, `NUL`, `COM1`, etc.).
+/// over-long paths, and reserved Windows device names (`CON`, `NUL`, `COM1`, etc.).
 pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
+    if raw.len() > MAX_ENTRY_PATH_LEN {
+        return None;
+    }
     let normalized = raw.replace('\\', "/");
-    if normalized.is_empty() || normalized.starts_with('/') || normalized.contains(':') {
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.contains('\0')
+    {
         return None;
     }
 
@@ -182,7 +271,7 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-/// Backward-compatible wrapper around `extract_payload_Detailed` returning total extracted bytes.
+/// Backward-compatible wrapper around `extract_payload_detailed` returning total extracted bytes.
 pub fn extract_payload<R: Read + Seek, F>(
     reader: R,
     target_dir: &Path,
@@ -195,20 +284,40 @@ where
     Ok(report.bytes_extracted)
 }
 
-/// Extracts either a `.tar.zst` or `.zip` payload stream into `target_dir` with:
-/// - Transactional backup & rollback on cancellation or failure (never deletes pre-existing files!)
-/// - Throttled progress reporting (~30 Hz) with `speed_bps` and `eta_seconds`
-/// - Per-file SHA-256 recording for `.tci/manifest.json` and differential upgrades
+/// Extracts either a `.tar.zst` or `.zip` payload stream into `target_dir` and commits immediately.
 pub fn extract_payload_detailed<R: Read + Seek, F>(
-    mut reader: R,
+    reader: R,
     target_dir: &Path,
     expected_uncompressed_bytes: Option<u64>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<ExtractionReport, String>
 where
     F: FnMut(InstallProgress),
 {
+    let staged = extract_payload_staged(reader, target_dir, expected_uncompressed_bytes, on_progress)?;
+    let report = staged.report.clone();
+    staged.commit();
+    Ok(report)
+}
+
+/// Extracts payload into `target_dir` inside a `StagedExtraction` transaction that can be
+/// rolled back if post-extraction manifest/registry/certificate/hook steps fail.
+pub fn extract_payload_staged<R: Read + Seek, F>(
+    mut reader: R,
+    target_dir: &Path,
+    expected_uncompressed_bytes: Option<u64>,
+    mut on_progress: F,
+) -> Result<StagedExtraction, String>
+where
+    F: FnMut(InstallProgress),
+{
     reset_cancel();
+
+    if target_dir.exists() && is_reparse_point(target_dir) {
+        return Err(
+            "SECURITY: Refusing to extract into a symlink or NTFS junction directory.".to_string(),
+        );
+    }
 
     // Detect archive magic (zstd vs zip)
     let mut magic = [0u8; 4];
@@ -263,34 +372,28 @@ where
         )
     };
 
+    let mut staged = StagedExtraction {
+        report: ExtractionReport {
+            bytes_extracted: 0,
+            files: manifest_files,
+            directories: manifest_dirs,
+        },
+        target_dir: target_dir.to_path_buf(),
+        backup_dir,
+        dir_existed_before,
+        created_files,
+        created_dirs,
+        backed_up_files,
+        committed: false,
+    };
+
     match result {
         Ok(bytes_extracted) => {
-            let _ = fs::remove_dir_all(&backup_dir);
-            Ok(ExtractionReport {
-                bytes_extracted,
-                files: manifest_files,
-                directories: manifest_dirs,
-            })
+            staged.report.bytes_extracted = bytes_extracted;
+            Ok(staged)
         }
         Err(err) => {
-            // Rollback newly created files
-            for f in created_files.iter().rev() {
-                let _ = fs::remove_file(f);
-            }
-            // Restore overwritten files from backup
-            for (backup_path, original_path) in backed_up_files.iter().rev() {
-                if backup_path.exists() {
-                    let _ = fs::rename(backup_path, original_path);
-                }
-            }
-            let _ = fs::remove_dir_all(&backup_dir);
-            // Remove newly created directories if empty
-            for d in created_dirs.iter().rev() {
-                let _ = fs::remove_dir(d);
-            }
-            if !dir_existed_before {
-                let _ = fs::remove_dir(target_dir);
-            }
+            staged.rollback();
             Err(err)
         }
     }
@@ -366,13 +469,14 @@ where
             ensure_dir_tracked(parent, target_dir, created_dirs, manifest_dirs)?;
         }
 
-        if crate::uninstaller::is_reparse_point(&out_path) {
+        if is_reparse_point(&out_path) {
             return Err(format!(
                 "Refusing to overwrite symlink or reparse point: {:?}",
                 out_path
             ));
         }
 
+        check_extraction_limits(0, bytes_extracted, files_completed + 1)?;
         backup_if_exists(&out_path, target_dir, backup_dir, backed_up_files, created_files)?;
 
         let mut outfile = File::create(&out_path)
@@ -393,7 +497,7 @@ where
             }
             bytes_extracted = bytes_extracted.saturating_add(n as u64);
             file_size += n as u64;
-            check_extraction_limits(file_size, bytes_extracted)?;
+            check_extraction_limits(file_size, bytes_extracted, files_completed + 1)?;
             io::Write::write_all(&mut outfile, &buffer[..n])
                 .map_err(|e| format!("Failed writing {}: {}", rel_str, e))?;
             hasher.update(&buffer[..n]);
@@ -404,11 +508,7 @@ where
                 let speed_bps = (bytes_extracted as f64 / elapsed_secs) as u64;
                 let effective_total = total_bytes.max(bytes_extracted);
                 let remaining = effective_total.saturating_sub(bytes_extracted);
-                let eta_seconds = if speed_bps > 0 {
-                    remaining / speed_bps
-                } else {
-                    0
-                };
+                let eta_seconds = remaining.checked_div(speed_bps).unwrap_or(0);
                 let percent = if effective_total > 0 {
                     ((bytes_extracted as f64 / effective_total as f64) * 100.0).min(99.0)
                 } else {
@@ -459,21 +559,25 @@ where
     let mut archive =
         ZipArchive::new(reader).map_err(|e| format!("Failed to read archive: {}", e))?;
     let total_files = archive.len();
+    if total_files > MAX_FILE_COUNT {
+        return Err("Archive exceeds maximum safe file count limit (50,000 files).".to_string());
+    }
 
     let mut total_uncompressed_bytes: u64 = 0;
     for i in 0..total_files {
         if let Ok(file) = archive.by_index(i) {
-            total_uncompressed_bytes += file.size();
+            total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(file.size());
         }
     }
 
     let mut bytes_extracted: u64 = 0;
+    let mut files_completed: usize = 0;
     let start_time = Instant::now();
     let mut last_emit = Instant::now();
 
     for i in 0..total_files {
         if is_cancelled() {
-            return Err("Installation cancelled by user.".to_string());
+            return Err("CANCELLED: Installation cancelled by user.".to_string());
         }
 
         let mut file = archive
@@ -500,13 +604,15 @@ where
                 ensure_dir_tracked(parent, target_dir, created_dirs, manifest_dirs)?;
             }
 
-            if crate::uninstaller::is_reparse_point(&out_path) {
+            if is_reparse_point(&out_path) {
                 return Err(format!(
                     "Refusing to overwrite symlink or reparse point: {:?}",
                     out_path
                 ));
             }
 
+            files_completed += 1;
+            check_extraction_limits(0, bytes_extracted, files_completed)?;
             backup_if_exists(&out_path, target_dir, backup_dir, backed_up_files, created_files)?;
 
             let mut outfile = File::create(&out_path)
@@ -517,7 +623,7 @@ where
             let mut buffer = [0u8; 65536];
             loop {
                 if is_cancelled() {
-                    return Err("Installation cancelled by user.".to_string());
+                    return Err("CANCELLED: Installation cancelled by user.".to_string());
                 }
 
                 let n = file
@@ -528,7 +634,7 @@ where
                 }
                 bytes_extracted = bytes_extracted.saturating_add(n as u64);
                 file_size += n as u64;
-                check_extraction_limits(file_size, bytes_extracted)?;
+                check_extraction_limits(file_size, bytes_extracted, files_completed)?;
                 io::Write::write_all(&mut outfile, &buffer[..n])
                     .map_err(|e| format!("Failed writing file {}: {}", raw_name, e))?;
 
@@ -540,11 +646,7 @@ where
                     let elapsed_secs = start_time.elapsed().as_secs_f64().max(0.001);
                     let speed_bps = (bytes_extracted as f64 / elapsed_secs) as u64;
                     let remaining = total_uncompressed_bytes.saturating_sub(bytes_extracted);
-                    let eta_seconds = if speed_bps > 0 {
-                        remaining / speed_bps
-                    } else {
-                        0
-                    };
+                    let eta_seconds = remaining.checked_div(speed_bps).unwrap_or(0);
                     let percent = if total_uncompressed_bytes > 0 {
                         (bytes_extracted as f64 / total_uncompressed_bytes as f64) * 100.0
                     } else {
@@ -596,7 +698,7 @@ fn ensure_dir_tracked(
     }
     for d in stack.into_iter().rev() {
         if d.exists() {
-            if crate::uninstaller::is_reparse_point(&d) {
+            if is_reparse_point(&d) {
                 return Err(format!(
                     "Refusing to traverse symlink or reparse point directory: {:?}",
                     d
@@ -650,12 +752,16 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Removes stale files and empty stale directories left over from a previous version
-/// after an in-place upgrade, using the previous `.tci\manifest.json`.
+/// after an in-place upgrade, using handle-verified reparse containment (`safe_fs`).
 pub fn cleanup_stale_upgrade_files(
     target_dir: &Path,
     old_manifest: &InstallManifest,
     new_files: &[InstalledFileEntry],
 ) {
+    if is_reparse_point(target_dir) {
+        return;
+    }
+
     let new_set: HashSet<String> = new_files
         .iter()
         .map(|f| f.relative_path.replace('\\', "/").to_lowercase())
@@ -666,48 +772,44 @@ pub fn cleanup_stale_upgrade_files(
         if !new_set.contains(&key) {
             if let Some(clean_rel) = sanitize_archive_entry_path(&old_file.relative_path) {
                 let stale_path = target_dir.join(clean_rel);
-                if stale_path.exists()
-                    && !crate::uninstaller::is_reparse_point(&stale_path)
-                    && stale_path.is_file()
-                {
-                    let _ = fs::remove_file(stale_path);
-                }
+                let _ = safe_remove_file(target_dir, &stale_path);
             }
         }
     }
 
-    // Prune empty stale directories deepest-first (`fs::remove_dir` never deletes non-empty dirs)
+    // Prune empty stale directories deepest-first
     let mut old_dirs = old_manifest.directories.clone();
     old_dirs.sort_by_key(|b| std::cmp::Reverse(b.len()));
     for old_dir in old_dirs {
         if let Some(clean_rel) = sanitize_archive_entry_path(&old_dir) {
             let dir_path = target_dir.join(clean_rel);
-            if dir_path.exists() && !crate::uninstaller::is_reparse_point(&dir_path) {
-                let _ = fs::remove_dir(&dir_path);
-            }
+            let _ = safe_remove_empty_dir(target_dir, &dir_path);
         }
     }
 }
 
-/// Writes the installation manifest to both `<install_dir>\.tci\manifest.json`
+/// Atomically writes the installation manifest to both `<install_dir>\.tci\manifest.json`
 /// and `%LOCALAPPDATA%\tci\<app_id>\manifest.json` so the uninstaller always knows
-/// the exact list of installed files and directories.
+/// the exact list of installed files, directories, certificates, and registry snapshots.
 pub fn write_install_manifest(manifest: &InstallManifest) -> Result<(), String> {
     let install_dir = Path::new(&manifest.install_dir);
     let tci_dir = install_dir.join(".tci");
+    verify_path_contained_no_reparse(install_dir, &tci_dir)?;
     fs::create_dir_all(&tci_dir)
         .map_err(|e| format!("Failed to create .tci manifest directory: {}", e))?;
+    verify_path_contained_no_reparse(install_dir, &tci_dir)?;
 
     let json = serde_json::to_vec_pretty(manifest)
         .map_err(|e| format!("Failed to serialize install manifest: {}", e))?;
 
-    fs::write(tci_dir.join("manifest.json"), &json)
-        .map_err(|e| format!("Failed to write .tci/manifest.json: {}", e))?;
+    let manifest_file = tci_dir.join("manifest.json");
+    verify_path_contained_no_reparse(install_dir, &manifest_file)?;
+    atomic_write_file(&manifest_file, &json)?;
 
     if let Some(local_data) = dirs::data_local_dir() {
         let backup_dir = local_data.join("tci").join(&manifest.app_id);
         if fs::create_dir_all(&backup_dir).is_ok() {
-            let _ = fs::write(backup_dir.join("manifest.json"), &json);
+            let _ = atomic_write_file(&backup_dir.join("manifest.json"), &json);
         }
     }
 
@@ -716,9 +818,11 @@ pub fn write_install_manifest(manifest: &InstallManifest) -> Result<(), String> 
 
 pub fn read_install_manifest(install_dir: &Path, app_id: &str) -> Option<InstallManifest> {
     let local_manifest = install_dir.join(".tci").join("manifest.json");
-    if let Ok(bytes) = fs::read(&local_manifest) {
-        if let Ok(m) = serde_json::from_slice::<InstallManifest>(&bytes) {
-            return Some(m);
+    if verify_path_contained_no_reparse(install_dir, &local_manifest).is_ok() {
+        if let Ok(bytes) = fs::read(&local_manifest) {
+            if let Ok(m) = serde_json::from_slice::<InstallManifest>(&bytes) {
+                return Some(m);
+            }
         }
     }
     if let Some(local_data) = dirs::data_local_dir() {
@@ -735,27 +839,32 @@ pub fn read_install_manifest(install_dir: &Path, app_id: &str) -> Option<Install
     None
 }
 
-/// Streams and extracts the payload from the best available source:
-/// 1. Appended SFX section in the current executable (`SectionReader`, O(1) memory + SHA-256 verification)
-/// 2. External payload file (`app_payload.tar.zst` or `app_payload.zip`)
-/// 3. Static `EMBEDDED_PAYLOAD` slice
-pub fn extract_from_best_source<F>(
+/// Streams and extracts the payload from the best available source inside a `StagedExtraction` transaction.
+pub fn extract_from_best_source_staged<F>(
     target_dir: &Path,
     expected_uncompressed_bytes: Option<u64>,
     mut on_progress: F,
-) -> Result<ExtractionReport, String>
+) -> Result<StagedExtraction, String>
 where
     F: FnMut(InstallProgress),
 {
     // 1. Check appended SFX footer in current executable (streaming from disk, constant memory)
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(footer) = read_footer_from_current_exe() {
+            if footer.format_version == 3 {
+                crate::footer::verify_v3_footer(&exe_path, &footer, None)?;
+            } else if crate::footer::pinned_ed25519_pubkey().is_some() {
+                return Err(
+                    "SECURITY: Unsigned SFX V1/V2 payload rejected by pinned runtime.".to_string(),
+                );
+            }
+
             if footer.payload_size > 0 {
                 let mut section =
                     SectionReader::open(&exe_path, footer.payload_offset, footer.payload_size)
                         .map_err(|e| format!("Failed opening appended payload section: {}", e))?;
 
-                if footer.payload_sha256 != [0u8; 32] {
+                if footer.format_version == 3 || footer.payload_sha256 != [0u8; 32] {
                     on_progress(InstallProgress {
                         stage: "verifying".into(),
                         current_file: "Verifying payload integrity (SHA-256)...".into(),
@@ -770,7 +879,7 @@ where
                     verify_section_sha256(&mut section, &footer.payload_sha256)?;
                 }
 
-                return extract_payload_detailed(
+                return extract_payload_staged(
                     section,
                     target_dir,
                     expected_uncompressed_bytes,
@@ -780,14 +889,29 @@ where
         }
     }
 
-    // 2. Check external file or embedded slice
+    // 2. Check embedded slice or (debug-only) external file
     let payload_bytes = get_embedded_or_external_payload()?;
-    extract_payload_detailed(
+    extract_payload_staged(
         Cursor::new(payload_bytes),
         target_dir,
         expected_uncompressed_bytes,
         on_progress,
     )
+}
+
+/// Streams and extracts the payload from the best available source and commits immediately.
+pub fn extract_from_best_source<F>(
+    target_dir: &Path,
+    expected_uncompressed_bytes: Option<u64>,
+    on_progress: F,
+) -> Result<ExtractionReport, String>
+where
+    F: FnMut(InstallProgress),
+{
+    let staged = extract_from_best_source_staged(target_dir, expected_uncompressed_bytes, on_progress)?;
+    let report = staged.report.clone();
+    staged.commit();
+    Ok(report)
 }
 
 pub fn get_embedded_or_external_payload() -> Result<Vec<u8>, String> {
@@ -799,6 +923,14 @@ pub fn get_embedded_or_external_payload() -> Result<Vec<u8>, String> {
 
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(footer) = read_footer_from_current_exe() {
+            if footer.format_version == 3 {
+                crate::footer::verify_v3_footer(&exe_path, &footer, None)?;
+            } else if crate::footer::pinned_ed25519_pubkey().is_some() {
+                return Err(
+                    "SECURITY: Unsigned SFX V1/V2 payload rejected by pinned runtime.".to_string(),
+                );
+            }
+
             if footer.payload_size > 0 {
                 let mut section =
                     SectionReader::open(&exe_path, footer.payload_offset, footer.payload_size)
@@ -812,6 +944,7 @@ pub fn get_embedded_or_external_payload() -> Result<Vec<u8>, String> {
             }
         }
 
+        #[cfg(debug_assertions)]
         if let Some(parent) = exe_path.parent() {
             for name in ["app_payload.tar.zst", "app_payload.zip"] {
                 let beside = parent.join(name);
@@ -823,6 +956,7 @@ pub fn get_embedded_or_external_payload() -> Result<Vec<u8>, String> {
         }
     }
 
+    #[cfg(debug_assertions)]
     for rel in [
         "payload/app_payload.tar.zst",
         "payload/app_payload.zip",

@@ -1,4 +1,7 @@
-use crate::models::{AppManifest, FileAssociation, InstallOptions};
+use crate::models::{
+    AppManifest, FileAssociation, FileAssociationSnapshot, InstallOptions, RegistrySnapshot,
+    UrlSchemeSnapshot,
+};
 
 #[cfg(target_os = "windows")]
 use winreg::enums::*;
@@ -113,7 +116,9 @@ pub fn check_existing_installation_with_name(
                     let start_menu_shortcut: Option<u32> =
                         key.get_value("TciStartMenuShortcut").ok();
                     let autostart: Option<u32> = key.get_value("TciAutostart").ok();
-                    let uninstall_str: Option<String> = key.get_value("QuietUninstallString").ok()
+                    let uninstall_str: Option<String> = key
+                        .get_value("QuietUninstallString")
+                        .ok()
                         .or_else(|| key.get_value("UninstallString").ok());
 
                     let is_legacy_nsis = candidate != app_id
@@ -149,12 +154,30 @@ pub fn register_full_installation(
     manifest: Option<&AppManifest>,
     total_size_bytes: u64,
 ) -> Result<(), String> {
+    register_full_installation_with_snapshot(options, manifest, total_size_bytes).map(|_| ())
+}
+
+pub fn register_full_installation_with_snapshot(
+    options: &InstallOptions,
+    manifest: Option<&AppManifest>,
+    total_size_bytes: u64,
+) -> Result<RegistrySnapshot, String> {
+    let scope = options
+        .install_scope
+        .as_deref()
+        .unwrap_or("perUser")
+        .to_string();
+
+    let mut snapshot = RegistrySnapshot {
+        install_scope: scope.clone(),
+        file_associations: Vec::new(),
+        url_schemes: Vec::new(),
+        previous_run_value: None,
+        added_to_path: false,
+    };
+
     #[cfg(target_os = "windows")]
     {
-        let scope = options
-            .install_scope
-            .as_deref()
-            .unwrap_or("perUser");
         let use_hklm = scope.eq_ignore_ascii_case("perMachine") && !is_dry_run();
         let root = if use_hklm {
             RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -217,7 +240,7 @@ pub fn register_full_installation(
         let _ = key.set_value("NoRepair", &0u32);
 
         // Save TCI state for future `/UPDATE` and silent upgrades
-        let _ = key.set_value("TciInstallScope", &scope.to_string());
+        let _ = key.set_value("TciInstallScope", &scope);
         let _ = key.set_value(
             "TciDesktopShortcut",
             &(if options.create_desktop_shortcut { 1u32 } else { 0u32 }),
@@ -243,7 +266,7 @@ pub fn register_full_installation(
             }
         }
 
-        // 2. Register `App Paths\<executable_name>` so `Win+R -> <exe>` works
+        // 2. Register `App Paths\<executable_name>` with ownership marker
         let app_paths_subkey = if is_dry_run() {
             format!(
                 r"Software\tci-sandbox\Microsoft\Windows\CurrentVersion\App Paths\{}",
@@ -258,59 +281,72 @@ pub fn register_full_installation(
         if let Ok((ap_key, _)) = root.create_subkey(&app_paths_subkey) {
             let _ = ap_key.set_value("", &exe_path);
             let _ = ap_key.set_value("Path", &options.install_dir);
+            let _ = ap_key.set_value("TciOwnerAppId", &options.app_id);
         }
 
-        // 3. Auto-launch on startup registry (`CurrentVersion\Run`)
+        // 3. Auto-launch on startup registry (`CurrentVersion\Run`) with snapshot
         let run_path = if is_dry_run() {
             r"Software\tci-sandbox\Microsoft\Windows\CurrentVersion\Run"
         } else {
             r"Software\Microsoft\Windows\CurrentVersion\Run"
         };
+        if let Ok(existing_run) = root.open_subkey_with_flags(run_path, KEY_READ) {
+            snapshot.previous_run_value = existing_run.get_value::<String, _>(&options.app_name).ok();
+        }
         if options.auto_launch_on_startup {
             if let Ok((run_key, _)) = root.create_subkey(run_path) {
-                let _ = run_key.set_value(&options.app_name, &format!("\"{}\"", exe_path));
+                run_key
+                    .set_value(&options.app_name, &format!("\"{}\"", exe_path))
+                    .map_err(|e| format!("Failed to write Run key: {}", e))?;
             }
         } else if let Ok(run_key) = root.open_subkey_with_flags(run_path, KEY_WRITE) {
             let _ = run_key.delete_value(&options.app_name);
         }
 
-        // 4. Register file associations and deep-link URL schemes if present in manifest
+        // 4. Register file associations and deep-link URL schemes with pre-mutation snapshots
         if let Some(m) = manifest {
             if !m.file_associations.is_empty() {
-                register_file_associations(&root, &m.app_id, &exe_path, &m.file_associations);
+                snapshot.file_associations = register_file_associations_with_snapshot(
+                    &root,
+                    &m.app_id,
+                    &exe_path,
+                    &m.file_associations,
+                )?;
             }
             if !m.url_schemes.is_empty() {
-                register_url_schemes(&root, &m.app_name, &exe_path, &m.url_schemes);
+                snapshot.url_schemes = register_url_schemes_with_snapshot(
+                    &root,
+                    &m.app_id,
+                    &m.app_name,
+                    &exe_path,
+                    &m.url_schemes,
+                )?;
             }
             let should_add_path = options.add_to_path.unwrap_or(m.add_to_path);
             if should_add_path && !is_dry_run() {
-                let _ = add_dir_to_user_path(&options.install_dir);
+                snapshot.added_to_path = add_dir_to_user_path(&options.install_dir)?;
             }
         }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = options;
         let _ = manifest;
         let _ = total_size_bytes;
     }
 
-    Ok(())
+    Ok(snapshot)
 }
 
 #[cfg(target_os = "windows")]
-fn register_file_associations(
+fn register_file_associations_with_snapshot(
     root: &RegKey,
     app_id: &str,
     exe_path: &str,
     associations: &[FileAssociation],
-) {
-    let classes_prefix = if is_dry_run() {
-        r"Software\tci-sandbox\Classes"
-    } else {
-        r"Software\Classes"
-    };
+) -> Result<Vec<FileAssociationSnapshot>, String> {
+    let classes_prefix = classes_prefix_for_mode();
+    let mut snapshots = Vec::new();
 
     for assoc in associations {
         let clean_ext = assoc.ext.trim_start_matches('.');
@@ -318,44 +354,70 @@ fn register_file_associations(
             continue;
         }
         let prog_id = format!("{}.{}", app_id, clean_ext);
-
         let ext_key_path = format!(r"{}\.{}", classes_prefix, clean_ext);
-        if let Ok((ext_key, _)) = root.create_subkey(&ext_key_path) {
-            let _ = ext_key.set_value("", &prog_id);
-            if let Some(ref mime) = assoc.mime_type {
-                let _ = ext_key.set_value("Content Type", mime);
-            }
-            if let Ok((ow_key, _)) = ext_key.create_subkey("OpenWithProgids") {
-                let _ = ow_key.set_value(&prog_id, &"");
-            }
+
+        let mut prev_default: Option<String> = None;
+        let mut prev_content_type: Option<String> = None;
+        if let Ok(existing_ext) = root.open_subkey_with_flags(&ext_key_path, KEY_READ) {
+            prev_default = existing_ext.get_value::<String, _>("").ok();
+            prev_content_type = existing_ext.get_value::<String, _>("Content Type").ok();
+        }
+        // Avoid recording our own ProgID as previous_default during an upgrade/repair
+        if prev_default.as_deref() == Some(prog_id.as_str()) {
+            prev_default = None;
+        }
+
+        let (ext_key, _) = root
+            .create_subkey(&ext_key_path)
+            .map_err(|e| format!("Failed creating extension key '{}': {}", ext_key_path, e))?;
+        ext_key
+            .set_value("", &prog_id)
+            .map_err(|e| format!("Failed setting default ProgID on '{}': {}", ext_key_path, e))?;
+        if let Some(ref mime) = assoc.mime_type {
+            let _ = ext_key.set_value("Content Type", mime);
+        }
+        if let Ok((ow_key, _)) = ext_key.create_subkey("OpenWithProgids") {
+            let _ = ow_key.set_value(&prog_id, &"");
         }
 
         let prog_key_path = format!(r"{}\{}", classes_prefix, prog_id);
-        if let Ok((prog_key, _)) = root.create_subkey(&prog_key_path) {
-            let desc = assoc
-                .description
-                .as_deref()
-                .unwrap_or(&assoc.name);
-            let _ = prog_key.set_value("", &desc);
-            if let Ok((icon_key, _)) = prog_key.create_subkey("DefaultIcon") {
-                let _ = icon_key.set_value("", &format!("\"{}\",0", exe_path));
-            }
-            if let Ok((cmd_key, _)) = prog_key.create_subkey(r"shell\open\command") {
-                let _ = cmd_key.set_value("", &format!("\"{}\" \"%1\"", exe_path));
-            }
+        let (prog_key, _) = root
+            .create_subkey(&prog_key_path)
+            .map_err(|e| format!("Failed creating ProgID key '{}': {}", prog_key_path, e))?;
+        let desc = assoc.description.as_deref().unwrap_or(&assoc.name);
+        let _ = prog_key.set_value("", &desc);
+        let _ = prog_key.set_value("TciOwnerAppId", &app_id);
+        if let Ok((icon_key, _)) = prog_key.create_subkey("DefaultIcon") {
+            let _ = icon_key.set_value("", &format!("\"{}\",0", exe_path));
         }
+        if let Ok((cmd_key, _)) = prog_key.create_subkey(r"shell\open\command") {
+            cmd_key
+                .set_value("", &format!("\"{}\" \"%1\"", exe_path))
+                .map_err(|e| format!("Failed setting command for '{}': {}", prog_id, e))?;
+        }
+
+        snapshots.push(FileAssociationSnapshot {
+            ext: clean_ext.to_string(),
+            prog_id,
+            previous_default: prev_default,
+            previous_content_type: prev_content_type,
+        });
     }
 
     notify_shell_associations_changed();
+    Ok(snapshots)
 }
 
 #[cfg(target_os = "windows")]
-fn register_url_schemes(root: &RegKey, app_name: &str, exe_path: &str, schemes: &[String]) {
-    let classes_prefix = if is_dry_run() {
-        r"Software\tci-sandbox\Classes"
-    } else {
-        r"Software\Classes"
-    };
+fn register_url_schemes_with_snapshot(
+    root: &RegKey,
+    app_id: &str,
+    app_name: &str,
+    exe_path: &str,
+    schemes: &[String],
+) -> Result<Vec<UrlSchemeSnapshot>, String> {
+    let classes_prefix = classes_prefix_for_mode();
+    let mut snapshots = Vec::new();
 
     for scheme in schemes {
         let clean = scheme.trim().trim_end_matches("://").trim_end_matches(':');
@@ -363,17 +425,53 @@ fn register_url_schemes(root: &RegKey, app_name: &str, exe_path: &str, schemes: 
             continue;
         }
         let scheme_path = format!(r"{}\{}", classes_prefix, clean);
-        if let Ok((s_key, _)) = root.create_subkey(&scheme_path) {
-            let _ = s_key.set_value("", &format!("URL:{} Protocol", app_name));
-            let _ = s_key.set_value("URL Protocol", &"");
-            if let Ok((icon_key, _)) = s_key.create_subkey("DefaultIcon") {
-                let _ = icon_key.set_value("", &format!("\"{}\",0", exe_path));
-            }
-            if let Ok((cmd_key, _)) = s_key.create_subkey(r"shell\open\command") {
-                let _ = cmd_key.set_value("", &format!("\"{}\" \"%1\"", exe_path));
+
+        let mut created_by_tci = true;
+        let mut previous_default = None;
+        let mut previous_icon = None;
+        let mut previous_command = None;
+
+        if let Ok(existing_key) = root.open_subkey_with_flags(&scheme_path, KEY_READ) {
+            let existing_owner: Option<String> = existing_key.get_value("TciOwnerAppId").ok();
+            if existing_owner.as_deref() != Some(app_id) {
+                created_by_tci = false;
+                previous_default = existing_key.get_value::<String, _>("").ok();
+                if let Ok(icon_k) = existing_key.open_subkey("DefaultIcon") {
+                    previous_icon = icon_k.get_value::<String, _>("").ok();
+                }
+                if let Ok(cmd_k) = existing_key.open_subkey(r"shell\open\command") {
+                    previous_command = cmd_k.get_value::<String, _>("").ok();
+                }
             }
         }
+
+        let (s_key, _) = root
+            .create_subkey(&scheme_path)
+            .map_err(|e| format!("Failed creating URL scheme key '{}': {}", scheme_path, e))?;
+        let _ = s_key.set_value("", &format!("URL:{} Protocol", app_name));
+        let _ = s_key.set_value("URL Protocol", &"");
+        if created_by_tci {
+            let _ = s_key.set_value("TciOwnerAppId", &app_id);
+        }
+        if let Ok((icon_key, _)) = s_key.create_subkey("DefaultIcon") {
+            let _ = icon_key.set_value("", &format!("\"{}\",0", exe_path));
+        }
+        if let Ok((cmd_key, _)) = s_key.create_subkey(r"shell\open\command") {
+            cmd_key
+                .set_value("", &format!("\"{}\" \"%1\"", exe_path))
+                .map_err(|e| format!("Failed setting URL scheme command '{}': {}", clean, e))?;
+        }
+
+        snapshots.push(UrlSchemeSnapshot {
+            scheme: clean.to_string(),
+            created_by_tci,
+            previous_default,
+            previous_command,
+            previous_icon,
+        });
     }
+
+    Ok(snapshots)
 }
 
 #[cfg(target_os = "windows")]
@@ -390,7 +488,7 @@ fn notify_shell_associations_changed() {
 }
 
 #[cfg(target_os = "windows")]
-pub fn add_dir_to_user_path(install_dir: &str) -> Result<(), String> {
+pub fn add_dir_to_user_path(install_dir: &str) -> Result<bool, String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (env_key, _) = hkcu
         .create_subkey("Environment")
@@ -412,8 +510,9 @@ pub fn add_dir_to_user_path(install_dir: &str) -> Result<(), String> {
             .set_value("Path", &new_path)
             .map_err(|e| e.to_string())?;
         broadcast_environment_change();
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -474,43 +573,133 @@ fn classes_prefix_for_mode() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-fn remove_classes_entries(
+fn hives_for_scope(install_scope: Option<&str>) -> Vec<RegKey> {
+    if is_dry_run() {
+        return vec![RegKey::predef(HKEY_CURRENT_USER)];
+    }
+    match install_scope {
+        Some(s) if s.eq_ignore_ascii_case("perUser") => vec![RegKey::predef(HKEY_CURRENT_USER)],
+        Some(s) if s.eq_ignore_ascii_case("perMachine") => {
+            vec![RegKey::predef(HKEY_LOCAL_MACHINE)]
+        }
+        _ => vec![
+            RegKey::predef(HKEY_CURRENT_USER),
+            RegKey::predef(HKEY_LOCAL_MACHINE),
+        ],
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn remove_classes_entries_with_snapshot(
     root: &RegKey,
     classes_prefix: &str,
     app_id: &str,
+    executable_name: Option<&str>,
     url_schemes: &[String],
     file_associations: &[String],
+    snapshot: Option<&RegistrySnapshot>,
 ) {
     for scheme in url_schemes {
         let clean = scheme.trim().trim_end_matches("://").trim_end_matches(':');
-        if !clean.is_empty() {
-            let _ = root.delete_subkey_all(format!(r"{}\{}", classes_prefix, clean));
+        if clean.is_empty() {
+            continue;
+        }
+        let scheme_path = format!(r"{}\{}", classes_prefix, clean);
+        let snap = snapshot.and_then(|s| {
+            s.url_schemes
+                .iter()
+                .find(|u| u.scheme.eq_ignore_ascii_case(clean))
+        });
+
+        if let Ok(s_key) = root.open_subkey_with_flags(&scheme_path, KEY_READ | KEY_WRITE) {
+            let owner: Option<String> = s_key.get_value("TciOwnerAppId").ok();
+            let owned_by_us = owner.as_deref() == Some(app_id);
+
+            if owned_by_us {
+                drop(s_key);
+                let _ = root.delete_subkey_all(&scheme_path);
+            } else if let Some(u_snap) = snap {
+                if !u_snap.created_by_tci {
+                    // Only restore our values if the command still points to our executable
+                    let points_to_us = executable_name
+                        .and_then(|exe| {
+                            s_key
+                                .open_subkey(r"shell\open\command")
+                                .ok()
+                                .and_then(|k| k.get_value::<String, _>("").ok())
+                                .map(|cmd| cmd.to_ascii_lowercase().contains(&exe.to_ascii_lowercase()))
+                        })
+                        .unwrap_or(false);
+
+                    if points_to_us {
+                        if let Some(ref prev_def) = u_snap.previous_default {
+                            let _ = s_key.set_value("", prev_def);
+                        }
+                        if let Some(ref prev_icon) = u_snap.previous_icon {
+                            if let Ok(ik) = s_key.open_subkey_with_flags("DefaultIcon", KEY_WRITE) {
+                                let _ = ik.set_value("", prev_icon);
+                            }
+                        }
+                        if let Some(ref prev_cmd) = u_snap.previous_command {
+                            if let Ok(ck) =
+                                s_key.open_subkey_with_flags(r"shell\open\command", KEY_WRITE)
+                            {
+                                let _ = ck.set_value("", prev_cmd);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     for ext in file_associations {
         let clean_ext = ext.trim_start_matches('.');
-        if !clean_ext.is_empty() {
-            let prog_id = format!("{}.{}", app_id, clean_ext);
-            let _ = root.delete_subkey_all(format!(r"{}\{}", classes_prefix, prog_id));
-            if let Ok(ow_key) = root.open_subkey_with_flags(
-                format!(r"{}\.{}\OpenWithProgids", classes_prefix, clean_ext),
-                KEY_WRITE,
-            ) {
+        if clean_ext.is_empty() {
+            continue;
+        }
+        let prog_id = format!("{}.{}", app_id, clean_ext);
+        let prog_key_path = format!(r"{}\{}", classes_prefix, prog_id);
+        let _ = root.delete_subkey_all(&prog_key_path);
+
+        let ext_key_path = format!(r"{}\.{}", classes_prefix, clean_ext);
+        if let Ok(ext_key) = root.open_subkey_with_flags(&ext_key_path, KEY_READ | KEY_WRITE) {
+            if let Ok(ow_key) = ext_key.open_subkey_with_flags("OpenWithProgids", KEY_WRITE) {
                 let _ = ow_key.delete_value(&prog_id);
+            }
+            let current_default: Option<String> = ext_key.get_value("").ok();
+            if current_default.as_deref() == Some(prog_id.as_str()) {
+                let snap = snapshot.and_then(|s| {
+                    s.file_associations
+                        .iter()
+                        .find(|a| a.ext.eq_ignore_ascii_case(clean_ext))
+                });
+                match snap.and_then(|a| a.previous_default.as_deref()) {
+                    Some(prev) => {
+                        let _ = ext_key.set_value("", &prev);
+                    }
+                    None => {
+                        let _ = ext_key.delete_value("");
+                    }
+                }
+                if let Some(prev_ct) = snap.and_then(|a| a.previous_content_type.as_deref()) {
+                    let _ = ext_key.set_value("Content Type", &prev_ct);
+                }
             }
         }
     }
 }
 
 /// Removes URL schemes and file associations that existed in a previous install
-/// manifest but are no longer declared in the upgraded manifest.
-pub fn remove_stale_registrations(
+/// manifest but are no longer declared in the upgraded manifest, strictly scoped to `install_scope`.
+pub fn remove_stale_registrations_scoped(
     app_id: &str,
+    install_scope: Option<&str>,
     old_schemes: &[String],
     new_schemes: &[String],
     old_assocs: &[String],
     new_assocs: &[String],
+    snapshot: Option<&RegistrySnapshot>,
 ) {
     let norm_scheme = |s: &str| {
         s.trim()
@@ -555,11 +744,16 @@ pub fn remove_stale_registrations(
     #[cfg(target_os = "windows")]
     {
         let classes_prefix = classes_prefix_for_mode();
-        for root in [
-            RegKey::predef(HKEY_CURRENT_USER),
-            RegKey::predef(HKEY_LOCAL_MACHINE),
-        ] {
-            remove_classes_entries(&root, classes_prefix, app_id, &stale_schemes, &stale_assocs);
+        for root in hives_for_scope(install_scope) {
+            remove_classes_entries_with_snapshot(
+                &root,
+                classes_prefix,
+                app_id,
+                None,
+                &stale_schemes,
+                &stale_assocs,
+                snapshot,
+            );
         }
         if !stale_assocs.is_empty() {
             notify_shell_associations_changed();
@@ -568,17 +762,39 @@ pub fn remove_stale_registrations(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = app_id;
+        let _ = (app_id, install_scope, snapshot);
     }
 }
 
-pub fn remove_full_registry_entries(
+/// Backward-compatible wrapper around `remove_stale_registrations_scoped`.
+pub fn remove_stale_registrations(
+    app_id: &str,
+    old_schemes: &[String],
+    new_schemes: &[String],
+    old_assocs: &[String],
+    new_assocs: &[String],
+) {
+    remove_stale_registrations_scoped(
+        app_id,
+        None,
+        old_schemes,
+        new_schemes,
+        old_assocs,
+        new_assocs,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn restore_and_remove_registry_entries(
     app_id: &str,
     app_name: &str,
+    install_scope: Option<&str>,
     executable_name: Option<&str>,
     url_schemes: &[String],
     file_associations: &[String],
     install_dir: Option<&str>,
+    snapshot: Option<&RegistrySnapshot>,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -589,15 +805,29 @@ pub fn remove_full_registry_entries(
             r"Software\Microsoft\Windows\CurrentVersion\Run"
         };
 
-        for root in [
-            RegKey::predef(HKEY_CURRENT_USER),
-            RegKey::predef(HKEY_LOCAL_MACHINE),
-        ] {
+        let effective_scope = install_scope.or_else(|| snapshot.map(|s| s.install_scope.as_str()));
+        for root in hives_for_scope(effective_scope) {
             let uninstall_path = uninstall_subkey_path(app_id);
             let _ = root.delete_subkey_all(&uninstall_path);
 
-            if let Ok(run_key) = root.open_subkey_with_flags(run_path, KEY_WRITE) {
-                let _ = run_key.delete_value(app_name);
+            if let Ok(run_key) = root.open_subkey_with_flags(run_path, KEY_READ | KEY_WRITE) {
+                let should_delete_run = match (
+                    run_key.get_value::<String, _>(app_name).ok(),
+                    install_dir,
+                ) {
+                    (Some(val), Some(dir)) => {
+                        val.to_ascii_lowercase().contains(&dir.trim_end_matches('\\').to_ascii_lowercase())
+                    }
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if should_delete_run {
+                    if let Some(prev) = snapshot.and_then(|s| s.previous_run_value.as_deref()) {
+                        let _ = run_key.set_value(app_name, &prev);
+                    } else {
+                        let _ = run_key.delete_value(app_name);
+                    }
+                }
             }
 
             if let Some(exe) = executable_name {
@@ -612,14 +842,38 @@ pub fn remove_full_registry_entries(
                         exe
                     )
                 };
-                let _ = root.delete_subkey_all(&app_paths_subkey);
+                let can_delete_app_paths = if let Ok(ap_key) = root.open_subkey(&app_paths_subkey) {
+                    let owner: Option<String> = ap_key.get_value("TciOwnerAppId").ok();
+                    let default_val: Option<String> = ap_key.get_value("").ok();
+                    owner.as_deref() == Some(app_id)
+                        || match (default_val, install_dir) {
+                            (Some(v), Some(d)) => v
+                                .to_ascii_lowercase()
+                                .contains(&d.trim_end_matches('\\').to_ascii_lowercase()),
+                            _ => false,
+                        }
+                } else {
+                    false
+                };
+                if can_delete_app_paths {
+                    let _ = root.delete_subkey_all(&app_paths_subkey);
+                }
             }
 
-            remove_classes_entries(&root, classes_prefix, app_id, url_schemes, file_associations);
+            remove_classes_entries_with_snapshot(
+                &root,
+                classes_prefix,
+                app_id,
+                executable_name,
+                url_schemes,
+                file_associations,
+                snapshot,
+            );
         }
 
         if let Some(dir) = install_dir {
-            if !is_dry_run() {
+            let remove_path = snapshot.map(|s| s.added_to_path).unwrap_or(true);
+            if remove_path && !is_dry_run() {
                 remove_dir_from_user_path(dir);
             }
         }
@@ -631,15 +885,39 @@ pub fn remove_full_registry_entries(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = app_id;
-        let _ = app_name;
-        let _ = executable_name;
-        let _ = url_schemes;
-        let _ = file_associations;
-        let _ = install_dir;
+        let _ = (
+            app_id,
+            app_name,
+            install_scope,
+            executable_name,
+            url_schemes,
+            file_associations,
+            install_dir,
+            snapshot,
+        );
     }
 
     Ok(())
+}
+
+pub fn remove_full_registry_entries(
+    app_id: &str,
+    app_name: &str,
+    executable_name: Option<&str>,
+    url_schemes: &[String],
+    file_associations: &[String],
+    install_dir: Option<&str>,
+) -> Result<(), String> {
+    restore_and_remove_registry_entries(
+        app_id,
+        app_name,
+        None,
+        executable_name,
+        url_schemes,
+        file_associations,
+        install_dir,
+        None,
+    )
 }
 
 fn current_yyyymmdd() -> String {

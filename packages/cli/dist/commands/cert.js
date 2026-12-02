@@ -193,6 +193,29 @@ async function runCert(action = 'check', target, options = {}) {
         }, null, 2));
         return;
     }
+    if (mode === 'keygen') {
+        const outDir = node_path_1.default.resolve(process.cwd(), options.outDir || './certs');
+        node_fs_1.default.mkdirSync(outDir, { recursive: true });
+        const kp = (0, sfx_1.generateEd25519Keypair)();
+        const keyPath = node_path_1.default.join(outDir, 'tci-signing.key.pem');
+        const pubPath = node_path_1.default.join(outDir, 'tci-signing.pub.hex');
+        node_fs_1.default.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+        node_fs_1.default.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
+        console.log(picocolors_1.default.green('\n✔ Ed25519 SFX V3 publisher signing keypair generated:\n'));
+        console.log(`  Private Key (.pem): ${picocolors_1.default.yellow(keyPath)} ${picocolors_1.default.gray('(do NOT commit to git!)')}`);
+        console.log(`  Public Key (.hex):  ${picocolors_1.default.cyan(pubPath)}`);
+        console.log(`  Ed25519 Pubkey Hex: ${picocolors_1.default.white(kp.publicKeyHex)}`);
+        console.log(picocolors_1.default.cyan('\nRuntime pinning & build configuration:\n'));
+        console.log(`  TCI_TRUSTED_PUBKEY_HEX=${kp.publicKeyHex}`);
+        console.log(JSON.stringify({
+            sign: {
+                ed25519PrivateKeyPath: node_path_1.default.relative(process.cwd(), keyPath).replace(/\\/g, '/'),
+                ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
+                ed25519PublicKeyHex: kp.publicKeyHex,
+            },
+        }, null, 2));
+        return;
+    }
     if (mode === 'verify') {
         if (!target) {
             console.error(picocolors_1.default.red('❌ Missing executable path. Usage: tci cert verify <setup.exe>'));
@@ -206,12 +229,28 @@ async function runCert(action = 'check', target, options = {}) {
         const info = (0, sfx_1.inspectSfxExecutable)(absExe);
         console.log(picocolors_1.default.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absExe}\n`));
         console.log(`  File Size:            ${info.fileSizeBytes} bytes`);
-        console.log(`  TCI SFX Footer:       ${info.hasFooter ? picocolors_1.default.green(info.isV2Armored ? 'VALID (V2 Armored)' : 'VALID (V1)') : picocolors_1.default.red('NOT FOUND')}`);
+        console.log(`  TCI SFX Footer:       ${info.hasFooter
+            ? picocolors_1.default.green(info.isV3Signed
+                ? 'VALID (V3 Ed25519 Signed + Armored)'
+                : info.isV2Armored
+                    ? 'VALID (V2 Armored)'
+                    : 'VALID (V1)')
+            : picocolors_1.default.red('NOT FOUND')}`);
         if (info.hasFooter) {
+            console.log(`  Format Version:       V${info.formatVersion}`);
             console.log(`  Footer Offset:        ${info.footerOffset}`);
             console.log(`  Authenticode Trailer: ${info.hasAuthenticodeTrailer ? picocolors_1.default.green('PRESENT (coexistence valid)') : picocolors_1.default.yellow('Not detected (unsigned)')}`);
+            if (info.isV3Signed) {
+                console.log(`  Ed25519 Signature:    ${info.signatureValid ? picocolors_1.default.green('VALID') : picocolors_1.default.red('INVALID')}`);
+                console.log(`  Runtime SHA-256:      ${info.runtimeDigestValid ? picocolors_1.default.green('MATCH') : picocolors_1.default.red('MISMATCH')} (${info.runtimeSha256Hex})`);
+                console.log(`  Signer Public Key:    ${info.ed25519PubkeyHex}`);
+                console.log(`  Manifest SHA-256:     ${info.manifestSha256Hex}`);
+            }
             console.log(`  Payload SHA-256:      ${info.payloadSha256Hex}`);
             console.log(`  UI Archive SHA-256:   ${info.uiSha256Hex}`);
+            if (info.isV3Signed && !info.signatureValid) {
+                process.exit(1);
+            }
         }
         else {
             process.exit(1);
@@ -244,6 +283,6 @@ async function runCert(action = 'check', target, options = {}) {
         }
         return;
     }
-    console.error(picocolors_1.default.red(`❌ Unknown cert subcommand '${action}'. Use: check, generate, or verify.`));
+    console.error(picocolors_1.default.red(`❌ Unknown cert subcommand '${action}'. Use: check, generate, keygen, or verify.`));
     process.exit(1);
 }

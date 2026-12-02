@@ -124,6 +124,12 @@ export class InstallerApi {
         }
         return invoke('minimize_installer');
     }
+    static async requestElevation() {
+        if (!isTauriEnvironment()) {
+            return;
+        }
+        return invoke('request_elevation');
+    }
     static async exitInstaller() {
         if (!isTauriEnvironment()) {
             return;

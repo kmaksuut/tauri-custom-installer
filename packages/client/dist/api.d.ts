@@ -12,6 +12,7 @@ export declare class InstallerApi {
     static openExternalUrl(url: string): Promise<void>;
     static startUninstallation(options: UninstallOptions, appName?: string, executableName?: string, onProgress?: (progress: UninstallProgress) => void): Promise<void>;
     static minimizeInstaller(): Promise<void>;
+    static requestElevation(): Promise<void>;
     static exitInstaller(): Promise<void>;
 }
 //# sourceMappingURL=api.d.ts.map

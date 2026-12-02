@@ -172,7 +172,9 @@ function getManagedManifests() {
     cargoTomls.push(sampleInstallerCargo);
   }
 
-  return { packageJsons, cargoTomls };
+  const tauriConfs = ['packages/runtime/tauri.conf.json'];
+
+  return { packageJsons, cargoTomls, tauriConfs };
 }
 
 function updateCargoPackageField(content, key, newValue) {
@@ -204,7 +206,7 @@ function runSync() {
     `\n[orchestrate:sync] Synchronizing canonical version (${targetVersion}) & repo (${repoWebUrl})${dryRun ? ' (dry-run)' : ''}...`
   );
 
-  const { packageJsons, cargoTomls } = getManagedManifests();
+  const { packageJsons, cargoTomls, tauriConfs } = getManagedManifests();
   let updated = 0;
 
   for (const rel of packageJsons) {
@@ -249,6 +251,23 @@ function runSync() {
         console.log(`  [dry-run] Would sync ${rel}`);
       } else {
         fs.writeFileSync(abs, next);
+        console.log(`  ✔ Synced ${rel}`);
+      }
+    }
+  }
+
+  for (const rel of tauriConfs) {
+    const abs = path.join(ROOT, rel);
+    if (!fs.existsSync(abs)) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    const conf = JSON.parse(raw);
+    if (conf.version !== targetVersion) {
+      conf.version = targetVersion;
+      updated++;
+      if (dryRun) {
+        console.log(`  [dry-run] Would sync ${rel}`);
+      } else {
+        fs.writeFileSync(abs, JSON.stringify(conf, null, 2) + '\n');
         console.log(`  ✔ Synced ${rel}`);
       }
     }
@@ -416,9 +435,9 @@ function collectCoreAndRepoAuditIssues() {
   const expectedVersion = rootPkg.version;
   const repoGitUrl = rootPkg.repository?.url || '';
   const repoWebUrl = repoGitUrl.replace(/\.git$/, '');
-  const { packageJsons, cargoTomls } = getManagedManifests();
+  const { packageJsons, cargoTomls, tauriConfs } = getManagedManifests();
 
-  // 1. Version & Repository Parity
+  // 1. Version, PublishConfig & Repository Parity
   for (const rel of packageJsons) {
     const abs = path.join(ROOT, rel);
     if (!fs.existsSync(abs)) {
@@ -431,6 +450,21 @@ function collectCoreAndRepoAuditIssues() {
     }
     if (pkg.repository?.url && pkg.repository.url !== repoGitUrl) {
       errors.push(`Repository mismatch in ${rel}: found '${pkg.repository.url}', expected '${repoGitUrl}'`);
+    }
+    if ((rel === 'packages/cli/package.json' || rel === 'packages/client/package.json') && pkg.publishConfig?.access !== 'public') {
+      errors.push(`${rel} must specify "publishConfig": { "access": "public" } for npmjs.com publishing`);
+    }
+  }
+
+  for (const rel of tauriConfs) {
+    const abs = path.join(ROOT, rel);
+    if (!fs.existsSync(abs)) {
+      errors.push(`Missing Tauri manifest: ${rel}`);
+      continue;
+    }
+    const conf = readJson(abs);
+    if (conf.version !== expectedVersion) {
+      errors.push(`Tauri version mismatch in ${rel}: found '${conf.version}', expected '${expectedVersion}' (run orchestrate:sync)`);
     }
   }
 
@@ -458,10 +492,12 @@ function collectCoreAndRepoAuditIssues() {
   // 2. Security Invariants in packages/core/src
   const coreChecks = [
     { file: 'packages/core/src/extractor.rs', patterns: ['get_authoritative_manifest', 'sanitize_archive_entry_path', 'MAX_SINGLE_FILE_BYTES', 'MAX_TOTAL_EXTRACTED_BYTES', 'is_reparse_point'] },
-    { file: 'packages/core/src/uninstaller.rs', patterns: ['pub fn is_reparse_point', 'is_dangerous_install_path', 'has_tci_artifacts'] },
-    { file: 'packages/core/src/commands.rs', patterns: ['get_authoritative_manifest', 'is_allowed_hook_registry_key', 'has_reparse_ancestor', 'remove_stale_registrations', 'install_certificate_file'] },
-    { file: 'packages/core/src/certs.rs', patterns: ['normalize_allowed_store', 'parse_certificate_bytes', 'verify_cert_thumbprint', 'is_reparse_point', 'is_dry_run'] },
-    { file: 'packages/core/src/footer.rs', patterns: ['TCI_FOOTER_MAGIC_V2', 'transform_armor_bytes'] },
+    { file: 'packages/core/src/uninstaller.rs', patterns: ['pub use crate::safe_fs::is_reparse_point', 'is_dangerous_install_path', 'has_tci_artifacts', 'verify_dir_ownership'] },
+    { file: 'packages/core/src/commands.rs', patterns: ['get_authoritative_manifest', 'is_allowed_hook_registry_key', 'has_reparse_ancestor', 'remove_stale_registrations', 'install_certificate_file', 'ELEVATION_REQUIRED'] },
+    { file: 'packages/core/src/certs.rs', patterns: ['normalize_allowed_store', 'parse_certificate_bytes', 'verify_cert_thumbprint', 'is_reparse_point', 'is_dry_run', 'MISSING_THUMBPRINT'] },
+    { file: 'packages/core/src/footer.rs', patterns: ['TCI_FOOTER_MAGIC_V2', 'TCI_FOOTER_MAGIC_V3', 'transform_armor_bytes', 'verify_v3_footer'] },
+    { file: 'packages/core/src/safe_fs.rs', patterns: ['verify_path_contained_no_reparse', 'safe_remove_file', 'atomic_write_file'] },
+    { file: 'packages/core/src/transaction.rs', patterns: ['InstallTransaction'] },
     { file: 'packages/core/src/lib.rs', patterns: ['percent_decode_path', 'sanitize_archive_entry_path'] },
     { file: 'packages/core/src/models.rs', patterns: ['#[serde(default)]'] },
   ];
@@ -497,8 +533,29 @@ function collectCoreAndRepoAuditIssues() {
     }
   }
 
-  // 3. Template Parity, READMEs & CLI Registration
+  // 2b. Strict CSP checks (no script-src 'unsafe-inline')
   const templates = listTemplateDirs();
+  const cspConfigs = [
+    'packages/runtime/tauri.conf.json',
+    ...templates.map((t) => `templates/${t}/src-tauri/tauri.conf.json`),
+  ];
+  for (const rel of cspConfigs) {
+    const abs = path.join(ROOT, rel);
+    if (!fs.existsSync(abs)) continue;
+    const conf = readJson(abs);
+    const csp = conf.app?.security?.csp || '';
+    const scriptSrc = csp.match(/script-src[^;]*/i)?.[0] || '';
+    if (scriptSrc.includes("'unsafe-inline'")) {
+      errors.push(`CSP script-src must not contain 'unsafe-inline' in ${rel}`);
+    }
+  }
+  const libRs = fs.readFileSync(path.join(ROOT, 'packages/core/src/lib.rs'), 'utf8');
+  const libScriptSrc = libRs.match(/script-src[^;"]*/i)?.[0] || '';
+  if (libScriptSrc.includes("'unsafe-inline'")) {
+    errors.push(`CSP script-src in packages/core/src/lib.rs must not contain 'unsafe-inline'`);
+  }
+
+  // 3. Template Parity, READMEs & CLI Registration
   const initTs = fs.readFileSync(path.join(ROOT, 'packages', 'cli', 'src', 'commands', 'init.ts'), 'utf8');
   for (const tpl of templates) {
     const tplRoot = path.join(ROOT, 'templates', tpl);
@@ -523,10 +580,13 @@ function collectCoreAndRepoAuditIssues() {
   }
   errors.push(...collectUiAuditIssues(templates));
 
-  // 4. Cross-AI Contributor Tooling
+  // 4. Cross-AI Contributor & LLM Documentation
   for (const aiFile of [
     'AGENTS.md',
     'CLAUDE.md',
+    'llms.txt',
+    'llms-full.txt',
+    'CHANGELOG.md',
     '.cursor/rules/tauri-custom-installer.mdc',
     '.github/copilot-instructions.md',
     '.agents/skills/tci-orchestrator/SKILL.md',
@@ -662,6 +722,7 @@ function runVerify() {
   }
   execStep('Test Rust Core', 'cargo', ['test', '--package', 'tauri-custom-installer-core']);
   verifyPackCleanliness('.');
+  verifyPackCleanliness('packages/client');
   verifyPackCleanliness('packages/cli');
   console.log('\n  ✔ Full verification suite passed.');
 }

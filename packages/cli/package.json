@@ -1,7 +1,10 @@
 {
   "name": "@tauri-custom-installer/cli",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "CLI toolkit for Tauri Custom Installer — build custom Tauri v2 installers with Tauri v2 itself",
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "tci": "./bin/tci.js",
     "tauri-custom-installer": "./bin/tci.js"

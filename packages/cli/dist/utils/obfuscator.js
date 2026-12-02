@@ -50,7 +50,9 @@ const DIRECTIVE_STRINGS = new Set([
     'use client',
     'use server',
 ]);
-const HTML_GUARD_SCRIPT = '<script data-tci-guard="1">(function(){try{document.addEventListener("contextmenu",function(e){e.preventDefault();},{capture:true});document.addEventListener("keydown",function(e){var k=(e.key||"").toUpperCase();var c=e.ctrlKey||e.metaKey;if(k==="F12"||(c&&e.shiftKey&&(k==="I"||k==="J"||k==="C"))||(c&&k==="U")){e.preventDefault();e.stopPropagation();}},{capture:true});}catch(_){}})();</script>';
+const GUARD_SCRIPT_FILENAME = 'tci-guard.js';
+const GUARD_SCRIPT_CODE = `(function(){try{document.addEventListener("contextmenu",function(e){e.preventDefault();},{capture:true});document.addEventListener("keydown",function(e){var k=(e.key||"").toUpperCase();var c=e.ctrlKey||e.metaKey;if(k==="F12"||(c&&e.shiftKey&&(k==="I"||k==="J"||k==="C"))||(c&&k==="U")){e.preventDefault();e.stopPropagation();}},{capture:true});}catch(_){}})();\n`;
+const HTML_GUARD_TAG = `<script src="./${GUARD_SCRIPT_FILENAME}" data-tci-guard="1"></script>`;
 function isIdentChar(ch) {
     const code = ch.charCodeAt(0);
     return ((code >= 48 && code <= 57) ||
@@ -371,6 +373,7 @@ function obfuscateUiBundleDirectory(distDir, options = {}) {
         return result;
     const baseSeed = options.seedHex || node_crypto_1.default.randomBytes(16).toString('hex');
     const allFiles = collectFiles(distDir);
+    let hasHtmlFiles = false;
     for (const filePath of allFiles) {
         const lower = filePath.toLowerCase();
         if (lower.endsWith('.map')) {
@@ -381,6 +384,9 @@ function obfuscateUiBundleDirectory(distDir, options = {}) {
             continue;
         }
         if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
+            if (node_path_1.default.basename(filePath) === GUARD_SCRIPT_FILENAME) {
+                continue;
+            }
             const original = node_fs_1.default.readFileSync(filePath, 'utf8');
             result.bytesBefore += Buffer.byteLength(original, 'utf8');
             const rel = node_path_1.default.relative(distDir, filePath).replace(/\\/g, '/');
@@ -402,21 +408,27 @@ function obfuscateUiBundleDirectory(distDir, options = {}) {
             continue;
         }
         if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+            hasHtmlFiles = true;
             const original = node_fs_1.default.readFileSync(filePath, 'utf8');
             result.bytesBefore += Buffer.byteLength(original, 'utf8');
             let updated = original.replace(/<!--[\s\S]*?-->/g, '');
             if (!updated.includes('data-tci-guard="1"')) {
                 if (updated.includes('</head>')) {
-                    updated = updated.replace('</head>', `${HTML_GUARD_SCRIPT}\n</head>`);
+                    updated = updated.replace('</head>', `${HTML_GUARD_TAG}\n</head>`);
                 }
                 else {
-                    updated = `${HTML_GUARD_SCRIPT}\n${updated}`;
+                    updated = `${HTML_GUARD_TAG}\n${updated}`;
                 }
             }
             node_fs_1.default.writeFileSync(filePath, updated, 'utf8');
             result.filesProcessed++;
             result.bytesAfter += Buffer.byteLength(updated, 'utf8');
         }
+    }
+    if (hasHtmlFiles) {
+        const guardPath = node_path_1.default.join(distDir, GUARD_SCRIPT_FILENAME);
+        node_fs_1.default.writeFileSync(guardPath, GUARD_SCRIPT_CODE, 'utf8');
+        result.bytesAfter += Buffer.byteLength(GUARD_SCRIPT_CODE, 'utf8');
     }
     return result;
 }

@@ -4,36 +4,40 @@ Security is foundational to `tauri-custom-installer` because installers routinel
 
 ## Supported Versions
 
-Only the latest minor release (`0.2.x` / `master`) receives active security patches and orchestrator audits.
+Only the latest minor release (`0.3.x` / `master`) receives active security patches and orchestrator audits.
 
 ## Architectural Security Controls
 
-### 1. Authoritative Manifest Trust Boundary
-- Security-sensitive fields (`app_name`, `app_id`, `executable_name`, `hooks`, `certificates`, `url_schemes`, `file_associations`, `add_to_path`, `uncompressed_size_bytes`) are always read directly by `packages/core` via `get_authoritative_manifest()` from the embedded SFX footer manifest or trusted Rust configuration.
-- Untrusted IPC payloads originating from WebView JavaScript cannot alter target registry keys, executable targets, or hook actions.
+### 1. Authoritative Manifest Trust Boundary (`TCI-01`, `TCI-05`)
+- Security-sensitive fields (`app_name`, `app_id`, `executable_name`, `hooks`, `certificates`, `url_schemes`, `file_associations`, `add_to_path`, `uncompressed_size_bytes`) are read directly by `packages/core` via `get_authoritative_manifest()` from the embedded SFX footer manifest or compiled-in Rust configuration.
+- Release builds (`#[cfg(not(debug_assertions))]`) disable external `TCI_MANIFEST_PATH`, cwd config, and external payload file fallbacks, and fail closed if no authoritative manifest is present.
+- Untrusted IPC payloads originating from WebView JavaScript cannot alter target registry keys, executable launch targets (`launch_installed_app`), process termination scopes (`kill_running`), or hook actions.
 
-### 2. Zero Shell-Out OS Integration
-- Windows Desktop/Start Menu shortcuts (`IShellLinkW`), native folder pickers (`IFileOpenDialog`), and certificate store installation (`CertOpenStore` / `CertAddEncodedCertificateToStore`) execute directly through native Win32 COM and CryptoAPI bindings.
+### 2. Native OS Integration (Runtime) & Safe CLI Execution (`TCI-12`)
+- Windows Desktop/Start Menu shortcuts (`IShellLinkW`), native folder pickers (`IFileOpenDialog`), UAC relaunch (`ShellExecuteW("runas")`), and certificate store installation (`CertOpenStore` / `CertAddEncodedCertificateToStore`) execute directly through native Win32 COM, Shell, and CryptoAPI bindings.
 - `packages/core` never spawns `powershell.exe`, `cmd.exe`, `wscript.exe`, or `certutil.exe` to execute installation steps.
-- CLI execution helpers (`packages/cli/src/utils/exec.ts`) automatically redact `/p <secret>` arguments before surfacing subprocess errors.
+- CLI execution helpers (`packages/cli/src/utils/exec.ts`) resolve native `.exe` binaries directly with `shell: false`, use `cmd.exe` only for `.cmd`/`.bat` shims with metacharacter escaping, and automatically redact `/p <secret>` arguments before surfacing subprocess errors.
 
-### 3. SFX V2 Cryptographic Armor & Integrity (`footer.rs` / `sfx.ts`)
+### 3. SFX V3 Ed25519 Signed Manifest & Integrity (`footer.rs` / `sfx.ts`)
 - Payload streams are checksummed with SHA-256 and verified before extraction via zero-copy bounded `SectionReader`.
-- Release SFX V2 executables (`TCI_SFX_V2`) armor both `ui.zip` and `manifest.json` using symmetric SHA-256 CTR encryption keyed to the payload hash, UI hash, runtime stub size, and section tag, preventing trivial static tampering or plain-text secret scraping while remaining compatible with trailing PE Authenticode `WIN_CERTIFICATE` signatures.
-- Stripped uninstaller generation (`write_stripped_uninstaller`) omits payload bytes and cleanly re-armors V2 UI and manifest sections under a zeroed payload digest.
+- Signed SFX V3 executables (`TCI_SFX_V3`) bind `runtime_sha256`, `ui_sha256`, `payload_sha256`, `manifest_sha256`, and strict contiguous non-overlapping section offsets/sizes under an Ed25519 publisher signature (`TCI_SFX_V3_SETUP`).
+- Compile-time key pinning via `TCI_TRUSTED_PUBKEY_HEX` causes `tci-runtime` to fail closed on unsigned V1/V2 packages or untrusted signers.
+- Stripped uninstaller generation (`write_stripped_uninstaller`) omits payload bytes while preserving V3 section armoring and the pre-signed `TCI_SFX_V3_UNINST` Ed25519 signature.
 
-### 4. Archive Bomb, Path Traversal & Reparse-Point Defenses (`extractor.rs` / `disk.rs` / `uninstaller.rs`)
-- Archive entries are normalized and checked with `sanitize_archive_entry_path` (rejects `..`, drive prefixes, null bytes, UNC paths, and rooted paths).
-- Archive symlinks and Windows NTFS junctions/reparse points (`is_reparse_point`) are rejected during extraction, certificate installation, and uninstallation.
-- Streaming decompression enforces hard size caps: `MAX_SINGLE_FILE_BYTES` (4 GB) and `MAX_TOTAL_EXTRACTED_BYTES` (16 GB), with transactional rollback on failure or cancellation.
-- `disk.rs` blocks dangerous installation targets (Windows directory, `System32`, drive roots, critical system paths).
+### 4. Handle-Verified Filesystem, Archive Bomb & Reparse-Point Defenses (`safe_fs.rs` / `extractor.rs` / `uninstaller.rs`)
+- Archive entries are normalized and checked with `sanitize_archive_entry_path` (rejects `..`, drive prefixes, null bytes, UNC paths, paths > 1024 chars, and Windows reserved device names).
+- Streaming decompression enforces hard limits: `MAX_SINGLE_FILE_BYTES` (4 GB), `MAX_TOTAL_EXTRACTED_BYTES` (16 GB), and `MAX_FILE_COUNT` (50,000 files).
+- `safe_fs.rs` validates ancestor directories and opens handles with `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW` containment checks and `SetFileInformationByHandle(FileDispositionInfo)` deletion to prevent NTFS junction and TOCTOU escapes during uninstallation, upgrade cleanup, and hook execution.
+- `uninstaller.rs` (`resolve_authoritative_uninstall_dir`) enforces `.tci/manifest.json` + `app_id` + executable ownership verification (`verify_dir_ownership`) and fails closed (`UNVERIFIED_TARGET`) when ownership cannot be proven.
 
-### 5. Declarative Hooks & Win32 Certificate Pinning (`commands.rs` / `certs.rs`)
-- Declarative registry hooks (`WriteRegistry`) are restricted via `is_allowed_hook_registry_key` and isolated under `HKCU\Software\tci-sandbox\...` whenever `TCI_DRY_RUN=1`.
-- Bundled X.509 certificate installation enforces strict store allow-lists (`Root`, `TrustedPublisher`, `CA`, `My`), validates ASN.1 DER or PEM structure, verifies pinned lowercase SHA-256 thumbprints when configured (`sha256Thumbprint`), blocks symlink/reparse-point traversal, and performs dry-run no-ops under `TCI_DRY_RUN=1`.
+### 5. Full-Lifecycle Transaction Journal & Scope-Aware Registry (`transaction.rs` / `registry.rs`)
+- `InstallTransaction` and `StagedExtraction` wrap extraction, atomic manifest writing (`atomic_write_file`), shortcuts, Windows Registry mutations, certificate enrollment, and declarative hooks in a unified rollback journal.
+- Registry mutations capture pre-existing `.ext` defaults, URL scheme handlers, and `Run` values into `RegistrySnapshot` and stamp `TciOwnerAppId` ownership markers so uninstall and upgrade cleanup restore prior handlers and stay isolated to the installed hive (`perUser` vs `perMachine`, or `HKCU\Software\tci-sandbox\...` under `TCI_DRY_RUN=1`).
 
-### 6. `tci://` Custom Protocol Hardening (`lib.rs`)
-- Custom protocol requests decode paths via `percent_decode_path` and sanitize every lookup via `sanitize_archive_entry_path` before reading files from the verified UI archive.
+### 6. Mandatory Certificate Pinning, Hooks & Strict CSP (`certs.rs` / `commands.rs` / `lib.rs`)
+- Bundled X.509 certificate installation requires a pinned 64-character SHA-256 thumbprint (`MISSING_THUMBPRINT` if omitted), enforces store/scope allow-lists (`Root`, `TrustedPublisher`, `CA`, `My`), requires `allowRootCa: true` for the `Root` store, and tracks `InstalledCertificateEntry` for optional removal on uninstall (`removeOnUninstall`).
+- Declarative hooks support `onError: "required" | "bestEffort"`, check `RunBundledExe` exit codes (`expectedExitCodes`), and enforce `is_allowed_hook_registry_key`.
+- Release CSP blocks `script-src 'unsafe-inline'` and sets `object-src 'none'`, `base-uri 'self'`, and `frame-ancestors 'none'`.
 
 ## Reporting a Vulnerability
 
