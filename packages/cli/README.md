@@ -70,7 +70,7 @@ Flags: `-r, --release` (default), `-d, --debug`, `--skip-app-build`, `--arch <x6
 - `tci cert check [cert.cer]` — Locates `signtool.exe` in PATH or Windows Kits 10/11 and optionally inspects an X.509 `.cer`/`.crt`/`.pem` file.
 - `tci cert generate [--out-dir ./certs] [--subject "..."]` — Generates a pure-Node self-signed DER `.cer` + PKCS#8 `.key.pem` test certificate and prints a ready-to-paste `tci.config.json` `certificates[]` snippet.
 - `tci cert keygen [--out-dir ./certs]` — Generates an Ed25519 SFX V3 publisher signing keypair (`tci-signing.key.pem` + `tci-signing.pub.hex`).
-- `tci cert verify <setup.exe | cert.cer>` — Inspects SFX V1/V2/V3 footers, Ed25519 signatures, runtime SHA-256, and Authenticode trailers on `.exe` files, **or** parses and prints SHA-256/SHA-1 thumbprints for `.cer`/`.crt`/`.pem` certificates.
+- `tci cert verify <setup.exe | cert.cer>` — Inspects SFX V1/V2/V3 footers, Ed25519 signatures, runtime SHA-256, and Authenticode trailers on `.exe` files, **or** parses and prints SHA-256 thumbprints for `.cer`/`.crt`/`.pem` certificates.
 
 ### `tci upgrade` (alias: `update`)
 

@@ -103,5 +103,17 @@ describe('Client SDK & Reactive Store', () => {
     const thumb = parseStructuredError('MISSING_THUMBPRINT: Pinned SHA-256 required.');
     expect(thumb.code).toBe('MISSING_THUMBPRINT');
     await expect(InstallerApi.requestElevation()).resolves.toBeUndefined();
+
+    // Linear-time ReDoS regression checks (CodeQL js/polynomial-redos)
+    const longSpacesErr = parseStructuredError(`ERR_CODE:${' '.repeat(50000)}boom\ntrailing`);
+    expect(longSpacesErr.code).toBe('ERR_CODE');
+    expect(longSpacesErr.message).toBe('boom\ntrailing');
+
+    const trailingSlashes = MockInstallerDriver.validateInstallPath(
+      `C:\\Windows${'\\'.repeat(50000)}`,
+      1024
+    );
+    expect(trailingSlashes.is_valid).toBe(false);
+    expect(trailingSlashes.error_code).toBe('INVALID_PATH');
   });
 });

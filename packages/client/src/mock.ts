@@ -164,7 +164,10 @@ export class MockInstallerDriver {
       };
     }
 
-    const lower = trimmed.toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+    let lower = trimmed.toLowerCase().replace(/\//g, '\\');
+    while (lower.endsWith('\\')) {
+      lower = lower.slice(0, -1);
+    }
     if (
       lower === 'c:' ||
       lower === 'c:\\windows' ||

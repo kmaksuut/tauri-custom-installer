@@ -16,7 +16,6 @@ export interface ParsedCertInfo {
   format: 'PEM' | 'DER';
   derBytes: Buffer;
   sha256Thumbprint: string;
-  sha1Thumbprint: string;
   subject?: string;
   issuer?: string;
   validTo?: string;
@@ -89,7 +88,6 @@ export function parseCertificateFile(certPath: string): ParsedCertInfo {
   }
 
   const sha256Thumbprint = crypto.createHash('sha256').update(derBytes).digest('hex');
-  const sha1Thumbprint = crypto.createHash('sha1').update(derBytes).digest('hex');
 
   let subject: string | undefined;
   let issuer: string | undefined;
@@ -101,7 +99,7 @@ export function parseCertificateFile(certPath: string): ParsedCertInfo {
     validTo = x509.validTo;
   }
 
-  return { format, derBytes, sha256Thumbprint, sha1Thumbprint, subject, issuer, validTo };
+  return { format, derBytes, sha256Thumbprint, subject, issuer, validTo };
 }
 
 function derLen(len: number): Buffer {
@@ -162,7 +160,7 @@ function derBitString(content: Buffer): Buffer {
 export function generateDevCertificate(
   outDir: string,
   subjectCn = 'Tauri Custom Installer Dev'
-): { cerPath: string; keyPath: string; sha256Thumbprint: string; sha1Thumbprint: string } {
+): { cerPath: string; keyPath: string; sha256Thumbprint: string } {
   fs.mkdirSync(outDir, { recursive: true });
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 2048,
@@ -215,9 +213,8 @@ export function generateDevCertificate(
   fs.writeFileSync(keyPath, privateKey, { encoding: 'utf8', mode: 0o600 });
 
   const sha256Thumbprint = crypto.createHash('sha256').update(certDer).digest('hex');
-  const sha1Thumbprint = crypto.createHash('sha1').update(certDer).digest('hex');
 
-  return { cerPath, keyPath, sha256Thumbprint, sha1Thumbprint };
+  return { cerPath, keyPath, sha256Thumbprint };
 }
 
 export async function runCert(
@@ -236,7 +233,6 @@ export async function runCert(
     console.log(`  Certificate (.cer): ${pc.cyan(generated.cerPath)}`);
     console.log(`  Private Key (.pem): ${pc.yellow(generated.keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
     console.log(`  SHA-256 Thumbprint: ${pc.white(generated.sha256Thumbprint)}`);
-    console.log(`  SHA-1 Thumbprint:   ${pc.gray(generated.sha1Thumbprint)}`);
     console.log(pc.cyan('\nExample tci.config.json entry (bundles & pins cert into installer):\n'));
     console.log(
       JSON.stringify(
@@ -310,8 +306,7 @@ export async function runCert(
       if (parsed.issuer) console.log(`  Issuer:             ${parsed.issuer}`);
       if (parsed.validTo) console.log(`  Valid To:           ${parsed.validTo}`);
       console.log(`  Format:             ${parsed.format} X.509`);
-      console.log(`  SHA-256 Thumbprint: ${pc.green(parsed.sha256Thumbprint)}`);
-      console.log(`  SHA-1 Thumbprint:   ${pc.gray(parsed.sha1Thumbprint)}\n`);
+      console.log(`  SHA-256 Thumbprint: ${pc.green(parsed.sha256Thumbprint)}\n`);
       return;
     }
 
@@ -376,7 +371,6 @@ export async function runCert(
       if (parsed.subject) console.log(`  ✔ Subject:            ${parsed.subject}`);
       if (parsed.validTo) console.log(`  ✔ Valid To:           ${parsed.validTo}`);
       console.log(`  ✔ SHA-256 Thumbprint: ${pc.green(parsed.sha256Thumbprint)}`);
-      console.log(`  ✔ SHA-1 Thumbprint:   ${parsed.sha1Thumbprint}`);
     }
     return;
   }

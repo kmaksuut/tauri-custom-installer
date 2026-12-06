@@ -72,7 +72,6 @@ function parseCertificateFile(certPath) {
         throw new Error(`File does not contain a valid ASN.1 DER X.509 certificate: ${certPath}`);
     }
     const sha256Thumbprint = node_crypto_1.default.createHash('sha256').update(derBytes).digest('hex');
-    const sha1Thumbprint = node_crypto_1.default.createHash('sha1').update(derBytes).digest('hex');
     let subject;
     let issuer;
     let validTo;
@@ -82,7 +81,7 @@ function parseCertificateFile(certPath) {
         issuer = x509.issuer;
         validTo = x509.validTo;
     }
-    return { format, derBytes, sha256Thumbprint, sha1Thumbprint, subject, issuer, validTo };
+    return { format, derBytes, sha256Thumbprint, subject, issuer, validTo };
 }
 function derLen(len) {
     if (len < 128)
@@ -166,8 +165,7 @@ function generateDevCertificate(outDir, subjectCn = 'Tauri Custom Installer Dev'
     node_fs_1.default.writeFileSync(cerPath, certDer);
     node_fs_1.default.writeFileSync(keyPath, privateKey, { encoding: 'utf8', mode: 0o600 });
     const sha256Thumbprint = node_crypto_1.default.createHash('sha256').update(certDer).digest('hex');
-    const sha1Thumbprint = node_crypto_1.default.createHash('sha1').update(certDer).digest('hex');
-    return { cerPath, keyPath, sha256Thumbprint, sha1Thumbprint };
+    return { cerPath, keyPath, sha256Thumbprint };
 }
 async function runCert(action = 'check', target, options = {}) {
     const mode = action.toLowerCase();
@@ -179,7 +177,6 @@ async function runCert(action = 'check', target, options = {}) {
         console.log(`  Certificate (.cer): ${picocolors_1.default.cyan(generated.cerPath)}`);
         console.log(`  Private Key (.pem): ${picocolors_1.default.yellow(generated.keyPath)} ${picocolors_1.default.gray('(do NOT commit to git!)')}`);
         console.log(`  SHA-256 Thumbprint: ${picocolors_1.default.white(generated.sha256Thumbprint)}`);
-        console.log(`  SHA-1 Thumbprint:   ${picocolors_1.default.gray(generated.sha1Thumbprint)}`);
         console.log(picocolors_1.default.cyan('\nExample tci.config.json entry (bundles & pins cert into installer):\n'));
         console.log(JSON.stringify({
             certificates: [
@@ -238,8 +235,7 @@ async function runCert(action = 'check', target, options = {}) {
             if (parsed.validTo)
                 console.log(`  Valid To:           ${parsed.validTo}`);
             console.log(`  Format:             ${parsed.format} X.509`);
-            console.log(`  SHA-256 Thumbprint: ${picocolors_1.default.green(parsed.sha256Thumbprint)}`);
-            console.log(`  SHA-1 Thumbprint:   ${picocolors_1.default.gray(parsed.sha1Thumbprint)}\n`);
+            console.log(`  SHA-256 Thumbprint: ${picocolors_1.default.green(parsed.sha256Thumbprint)}\n`);
             return;
         }
         const info = (0, sfx_1.inspectSfxExecutable)(absTarget);
@@ -295,7 +291,6 @@ async function runCert(action = 'check', target, options = {}) {
             if (parsed.validTo)
                 console.log(`  ✔ Valid To:           ${parsed.validTo}`);
             console.log(`  ✔ SHA-256 Thumbprint: ${picocolors_1.default.green(parsed.sha256Thumbprint)}`);
-            console.log(`  ✔ SHA-1 Thumbprint:   ${parsed.sha1Thumbprint}`);
         }
         return;
     }

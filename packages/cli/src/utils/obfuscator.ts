@@ -384,6 +384,20 @@ function collectFiles(dir: string): string[] {
  * Strips source maps & comments, encodes JS string literals into a polymorphic
  * XOR+Base64 lookup table, and injects runtime DevTools/contextmenu hardening into HTML files.
  */
+function stripHtmlComments(html: string): string {
+  let out = html;
+  let start = out.indexOf('<!--');
+  while (start !== -1) {
+    const end = out.indexOf('-->', start + 2);
+    if (end === -1) {
+      break;
+    }
+    out = out.slice(0, start) + out.slice(end + 3);
+    start = out.indexOf('<!--');
+  }
+  return out;
+}
+
 export function obfuscateUiBundleDirectory(
   distDir: string,
   options: ObfuscateOptions = {}
@@ -450,7 +464,7 @@ export function obfuscateUiBundleDirectory(
       hasHtmlFiles = true;
       const original = fs.readFileSync(filePath, 'utf8');
       result.bytesBefore += Buffer.byteLength(original, 'utf8');
-      let updated = original.replace(/<!--[\s\S]*?-->/g, '');
+      let updated = stripHtmlComments(original);
       if (!updated.includes('data-tci-guard="1"')) {
         if (updated.includes('</head>')) {
           updated = updated.replace('</head>', `${HTML_GUARD_TAG}\n</head>`);

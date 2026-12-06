@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **CodeQL Security Hardening (5/5 Alerts Resolved)**:
+  - Eliminated polynomial ReDoS regexes (`js/polynomial-redos`) in `parseStructuredError` (`packages/client/src/api.ts`) and `MockInstallerDriver.validateInstallPath` (`packages/client/src/mock.ts`) by switching to linear O(n) string scanning.
+  - Prevented potential secret exposure in build failure logs (`js/clear-text-logging`) in `signExecutableIfConfigured` (`packages/cli/src/commands/build.ts`) by removing `signPasswordEnv` interpolation from missing-env error strings.
+  - Removed deprecated SHA-1 certificate hashing (`js/weak-cryptographic-algorithm`) from `packages/cli/src/commands/cert.ts`, standardizing exclusively on SHA-256 thumbprints.
+  - Replaced single-pass regex HTML comment stripping (`js/incomplete-multi-character-sanitization`) in `packages/cli/src/utils/obfuscator.ts` with iterative zero-regex `stripHtmlComments()`.
+
 ### Fixed
 - **Tauri CLI Auto-Resolution (`dev --tauri`, `check`, `build`)**: Added `resolveTauriCliCommand()` in `packages/cli/src/utils/exec.ts` supporting local `node_modules/.bin/tauri.exe` (Bun on Windows), `tauri.cmd` (npm/pnpm/yarn on Windows), POSIX `tauri`, global `PATH`, and `cargo tauri`, plus safe Windows `.cmd`/`.bat` handling in `tryExecOutput`. Fixed `tci dev --tauri`, `tci check`, and `tci build` failing or falsely reporting Tauri CLI missing in Bun/npm workspaces, and added clear `installer/node_modules` preflight diagnostics.
 - **`tci init` Package Manager Alignment**: `syncInstallerMetadataAndSdk` now adapts `installer/src-tauri/tauri.conf.json` `beforeDevCommand` and `beforeBuildCommand` to the detected package manager (`bun`, `npm`, `pnpm`, `yarn`) so `tci dev --tauri` works out of the box across package managers.

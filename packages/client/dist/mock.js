@@ -134,7 +134,10 @@ export class MockInstallerDriver {
                 error_message: 'Installation path cannot be empty.',
             };
         }
-        const lower = trimmed.toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+        let lower = trimmed.toLowerCase().replace(/\//g, '\\');
+        while (lower.endsWith('\\')) {
+            lower = lower.slice(0, -1);
+        }
         if (lower === 'c:' ||
             lower === 'c:\\windows' ||
             lower.startsWith('c:\\windows\\') ||

@@ -8,7 +8,6 @@ export interface ParsedCertInfo {
     format: 'PEM' | 'DER';
     derBytes: Buffer;
     sha256Thumbprint: string;
-    sha1Thumbprint: string;
     subject?: string;
     issuer?: string;
     validTo?: string;
@@ -29,6 +28,5 @@ export declare function generateDevCertificate(outDir: string, subjectCn?: strin
     cerPath: string;
     keyPath: string;
     sha256Thumbprint: string;
-    sha1Thumbprint: string;
 };
 export declare function runCert(action?: string, target?: string, options?: CertCommandOptions): Promise<void>;

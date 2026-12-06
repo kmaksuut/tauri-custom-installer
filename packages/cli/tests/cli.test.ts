@@ -70,7 +70,11 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
       'utf8'
     );
     fs.writeFileSync(mapPath, '{"version":3}', 'utf8');
-    fs.writeFileSync(htmlPath, '<!doctype html><html><head><title>App</title></head><body><!-- secret --></body></html>', 'utf8');
+    fs.writeFileSync(
+      htmlPath,
+      '<!doctype html><html><head><title>App</title></head><body><!-- secret --><!<!-- nested -->--></body></html>',
+      'utf8'
+    );
 
     const res = obfuscateUiBundleDirectory(uiDir, { seedHex: '00112233445566778899aabbccddeeff' });
     expect(res.sourcemapsRemoved).toBe(1);
@@ -87,6 +91,7 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(obfHtml).toContain('src="./tci-guard.js"');
     expect(obfHtml).not.toContain('<script data-tci-guard="1">(');
     expect(obfHtml).not.toContain('<!-- secret -->');
+    expect(obfHtml).not.toContain('<!--');
     expect(fs.existsSync(path.join(uiDir, 'tci-guard.js'))).toBe(true);
 
     const loaded = await import(pathToFileURL(jsPath).href);
@@ -142,7 +147,6 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     const parsed = parseCertificateFile(generated.cerPath);
     expect(parsed.format).toBe('DER');
     expect(parsed.sha256Thumbprint).toBe(generated.sha256Thumbprint);
-    expect(parsed.sha1Thumbprint).toBe(generated.sha1Thumbprint);
   });
 
   it('cleans temporary staging and payload directories with runClean', () => {

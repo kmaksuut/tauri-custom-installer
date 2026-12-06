@@ -361,6 +361,19 @@ function collectFiles(dir) {
  * Strips source maps & comments, encodes JS string literals into a polymorphic
  * XOR+Base64 lookup table, and injects runtime DevTools/contextmenu hardening into HTML files.
  */
+function stripHtmlComments(html) {
+    let out = html;
+    let start = out.indexOf('<!--');
+    while (start !== -1) {
+        const end = out.indexOf('-->', start + 2);
+        if (end === -1) {
+            break;
+        }
+        out = out.slice(0, start) + out.slice(end + 3);
+        start = out.indexOf('<!--');
+    }
+    return out;
+}
 function obfuscateUiBundleDirectory(distDir, options = {}) {
     const result = {
         filesProcessed: 0,
@@ -411,7 +424,7 @@ function obfuscateUiBundleDirectory(distDir, options = {}) {
             hasHtmlFiles = true;
             const original = node_fs_1.default.readFileSync(filePath, 'utf8');
             result.bytesBefore += Buffer.byteLength(original, 'utf8');
-            let updated = original.replace(/<!--[\s\S]*?-->/g, '');
+            let updated = stripHtmlComments(original);
             if (!updated.includes('data-tci-guard="1"')) {
                 if (updated.includes('</head>')) {
                     updated = updated.replace('</head>', `${HTML_GUARD_TAG}\n</head>`);

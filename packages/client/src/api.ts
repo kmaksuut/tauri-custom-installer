@@ -13,13 +13,17 @@ import type {
 
 export function parseStructuredError(err: unknown): StructuredError {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
-  const match = raw.match(/^([A-Z0-9_]+):\s*(.*)$/);
-  if (match) {
-    return {
-      code: match[1],
-      message: match[2] || raw,
-      details: raw,
-    };
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const code = raw.slice(0, colonIdx);
+    if (/^[A-Z0-9_]+$/.test(code)) {
+      const message = raw.slice(colonIdx + 1).trimStart();
+      return {
+        code,
+        message: message || raw,
+        details: raw,
+      };
+    }
   }
   return {
     code: 'INTERNAL_ERROR',

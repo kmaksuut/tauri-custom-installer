@@ -829,7 +829,7 @@ async function signExecutableIfConfigured(
       if (appConfig.signPasswordEnv) {
         const password = process.env[appConfig.signPasswordEnv];
         if (!password) {
-          return `Signing failed (Environment variable '${appConfig.signPasswordEnv}' is not set)`;
+          return 'Signing failed (Configured PFX password environment variable is not set)';
         }
         args.push('/p', password);
       }
