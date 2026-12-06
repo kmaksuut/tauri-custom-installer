@@ -2,9 +2,15 @@
 
 Security is foundational to `tauri-custom-installer` because installers routinely handle filesystem extraction, Windows Registry entries, certificate stores, and elevated setup flows.
 
-## Supported Versions
+## Supported Versions & Security Advisories
 
-Only the latest minor release (`0.3.x` / `master`) receives active security patches and orchestrator audits.
+Only the latest patch release (`>= 0.3.1` / `master`) receives active security patches and orchestrator audits. Earlier versions have known security issues and should not be used in production:
+
+| Version | Status | Known Advisories & Remediation |
+| --- | --- | --- |
+| **`>= 0.3.1`** | ✅ **Supported** | Fixes `TCI-01`–`TCI-07` and RustSec/Bun supply-chain advisories (`zip 9.9.0`, `ed25519-dalek 3.0.0`, `cross-spawn ^7.1.2`). |
+| **`0.3.0`** | ❌ **Unsupported — Upgrade to `>= 0.3.1`** | Affected by `TCI-01` (elevated cleanup worker `%TEMP%` race), `TCI-02` (`rundll32.exe` binary planting), `TCI-03` (unpinned CLI runtime by default), `TCI-04` (extractor/hook TOCTOU), `TCI-05` (PID-reuse termination race), `TCI-06` (updater `latest.json` SHA-256 in `signature`), plus `zip 2.6.1` and `cross-spawn 7.0.6`. |
+| **`< 0.3.0` (`0.2.0`, `0.2.1`)** | ❌ **Unsupported — Upgrade to `>= 0.3.1`** | Affected by all `0.3.0` advisories plus missing SFX V3 Ed25519 signing, missing ownership-verified uninstall/transactional rollback, and `script-src 'unsafe-inline'` CSP. |
 
 ## Architectural Security Controls
 

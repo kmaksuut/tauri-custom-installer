@@ -193,7 +193,7 @@ jobs:
           npm run build
           npm install -g npm@latest
 
-      - name: Publish @tauri-custom-installer/client, @tauri-custom-installer/cli & tauri-custom-installer
+      - name: Publish @tauri-custom-installer/client & @tauri-custom-installer/cli
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -217,7 +217,19 @@ jobs:
               return 0
             fi
             if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-              (cd "$dir" && npm publish --access public)
+              set +e
+              OUT=$( (cd "$dir" && npm publish --access public) 2>&1 )
+              RC=$?
+              set -e
+              echo "$OUT"
+              if [ $RC -ne 0 ]; then
+                if echo "$OUT" | grep -q "E_STAGE_REQUIRED"; then
+                  echo ">>> Token requires staged publishing; running npm stage publish for $name@$VERSION..."
+                  (cd "$dir" && npm stage publish --access public)
+                else
+                  return $RC
+                fi
+              fi
             else
               (cd "$dir" && npm publish --provenance --access public)
             fi
@@ -225,4 +237,3 @@ jobs:
 
           publish_pkg "packages/client" "@tauri-custom-installer/client"
           publish_pkg "packages/cli" "@tauri-custom-installer/cli"
-          publish_pkg "." "tauri-custom-installer"
