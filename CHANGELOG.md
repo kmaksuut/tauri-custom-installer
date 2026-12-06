@@ -5,6 +5,20 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **Tauri CLI Auto-Resolution (`dev --tauri`, `check`, `build`)**: Added `resolveTauriCliCommand()` in `packages/cli/src/utils/exec.ts` supporting local `node_modules/.bin/tauri.exe` (Bun on Windows), `tauri.cmd` (npm/pnpm/yarn on Windows), POSIX `tauri`, global `PATH`, and `cargo tauri`, plus safe Windows `.cmd`/`.bat` handling in `tryExecOutput`. Fixed `tci dev --tauri`, `tci check`, and `tci build` failing or falsely reporting Tauri CLI missing in Bun/npm workspaces, and added clear `installer/node_modules` preflight diagnostics.
+- **`tci init` Package Manager Alignment**: `syncInstallerMetadataAndSdk` now adapts `installer/src-tauri/tauri.conf.json` `beforeDevCommand` and `beforeBuildCommand` to the detected package manager (`bun`, `npm`, `pnpm`, `yarn`) so `tci dev --tauri` works out of the box across package managers.
+- **`tci cert verify` X.509 Support**: `tci cert verify <target>` now verifies both SFX `.exe` footers/Ed25519 signatures and X.509 `.cer`/`.crt`/`.pem`/`.der` certificate SHA-256 thumbprints.
+- **`tci winget` CLI Options & Config Aliases**: Fixed `-o` / `--out-dir` flag handling in `runWinget` (added `--out` and `--url`), and added backward-compatible aliases in `detectAppConfig` (`appName`, `appId`, `executableName`, `uiRoot`, `installMode`).
+- **Root `package.json` & Subpackage MIT License Hygiene**: Pointed root `bin` entries to `packages/cli/bin/tci.js`, included `LICENSE` and `packages/core/build.rs` in root `files`, and added `LICENSE` files inside `packages/cli/` and `packages/client/` for npm tarballs.
+
+### Documentation
+- **Up-to-Date Setup & `bunx tci dev --tauri` Guides**: Rewrote setup walkthroughs across `README.md`, `docs/INTEGRATION_GUIDE.md`, `packages/cli/README.md`, `packages/client/README.md`, `packages/core/README.md`, and all 5 `templates/*/README.md` files with accurate dev ports (`1421`–`1424`), canonical `tci.config.json` schema, SFX V3 Ed25519 keygen/auto-pinning, `InstallerApi.startInstallation` / `process_ids` examples, and native `TCI_DRY_RUN=1` sandbox instructions.
+- **Architecture, Registry, CI/CD & Security Policy Refresh**: Updated `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/WINDOWS_REGISTRY.md`, and `docs/CI_CD.md` for `>= 0.3.2`, Node 24 GitHub Actions (`checkout@v7`, `action-gh-release@v3`), `cargo audit` + `bun audit`, and npm Trusted Publishing (OIDC SLSA provenance).
+- **LLM & AI Contributor Sync**: Updated `llms.txt`, `llms-full.txt`, `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/tauri-custom-installer.mdc`, `.github/copilot-instructions.md`, all 5 `.agents/skills/*/SKILL.md` skills, and all 3 `.claude/agents/*.md` subagent definitions to match the `v0.3.2+` SFX V3 architecture and security invariants.
+
 ## [0.3.2] - 2026-12-06
 
 ### Fixed

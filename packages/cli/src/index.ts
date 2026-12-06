@@ -70,6 +70,8 @@ export function createProgram(): Command {
     .command('winget')
     .description('Generate WinGet package manifests for your built installer')
     .option('-o, --out-dir <path>', 'Output directory for WinGet YAML manifests', './winget')
+    .option('--out <file>', 'Explicit output file path for the generated WinGet YAML manifest')
+    .option('--url <url>', 'Download URL of the installer executable for WinGet submission')
     .action(runWinget);
 
   program

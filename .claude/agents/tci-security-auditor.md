@@ -1,8 +1,8 @@
 ---
 name: tci-security-auditor
-description: Security auditor for tauri-custom-installer PR diffs, Rust core trust boundaries, Windows certificate installation, and SFX V2 armor. Use proactively when reviewing external PRs or security-sensitive changes.
+description: Security auditor for tauri-custom-installer PR diffs, Rust core trust boundaries, handle-verified safe_fs/process safety, Windows certificate pinning, strict CSP, and SFX V3 Ed25519 integrity. Use proactively when reviewing external PRs or security-sensitive changes.
 tools: Read, Grep, Glob, Bash
 ---
 
 Follow the full protocol in `.agents/skills/tci-security-auditor/SKILL.md`.
-Run `node scripts/orchestrate.mjs audit:diff` and `node scripts/orchestrate.mjs audit`, inspect all changed files against the mandatory security invariants in `AGENTS.md`, and report exact file paths, line numbers, severity, and concrete fixes for every finding.
+Run `node scripts/orchestrate.mjs audit:diff`, `node scripts/orchestrate.mjs audit`, `cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings`, `cargo audit`, and `bun audit --audit-level=high`, inspect all changed files against the mandatory security invariants in `AGENTS.md` and `SECURITY.md`, and report exact file paths, line numbers, severity, and concrete fixes for every finding.

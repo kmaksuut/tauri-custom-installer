@@ -105,7 +105,7 @@ function getCliPackageVersion() {
     catch {
         // ignore
     }
-    return '0.3.0';
+    return '0.3.2';
 }
 function findDirUpwards(startDir, subPath) {
     let curr = node_path_1.default.resolve(startDir);
@@ -200,8 +200,10 @@ function writeInstallerAgentsMd(targetDir, templateName) {
         '',
         '## Common Workflows',
         '',
-        '- Live UI preview + safe registry sandbox (`TCI_DRY_RUN=1`): `tci dev`',
-        '- Build standalone `*-setup.exe`: `tci build`',
+        '- Browser HMR UI preview with mock simulator: `tci dev` (or `bunx tci dev`)',
+        '- Native Tauri window with safe registry sandbox (`TCI_DRY_RUN=1`): `tci dev --tauri` (or `bunx tci dev --tauri`)',
+        '- Generate Ed25519 SFX V3 publisher signing keypair: `tci cert keygen`',
+        '- Build standalone `*-Setup.exe`: `tci build` (or `bunx tci build`)',
         '- Refresh SDK, core crate, and metadata after upgrading `tci`: `tci upgrade`',
         '- Remove staging/temp build artifacts: `tci clean`',
         '- Diagnose toolchain and config sync: `tci check`',
@@ -210,7 +212,8 @@ function writeInstallerAgentsMd(targetDir, templateName) {
         '',
         '1. Always call `InstallerApi.validateInstallPath(path, requiredBytes)` before starting installation and surface validation/permission errors to the user.',
         '2. Call `InstallerApi.checkRunning(executableName, installDir)` before overwriting an existing install and offer `InstallerApi.killRunning(pids, executableName, installDir)`.',
-        '3. Never shell out to PowerShell/CMD/VBScript or bypass TCI security boundaries; all OS operations (Win32 COM shortcuts, Registry, SFX extraction, uninstaller) run through `tauri-custom-installer-core`.',
+        '3. For `perMachine` installations, handle `ELEVATION_REQUIRED` and call `InstallerApi.requestElevation()` when Administrator elevation is needed.',
+        '4. Never shell out to PowerShell/CMD/VBScript/`certutil`/`rundll32` or weaken strict CSP (`script-src` without `\'unsafe-inline\'`); all OS operations run through `tauri-custom-installer-core`.',
         '',
     ];
     node_fs_1.default.writeFileSync(node_path_1.default.join(targetDir, 'AGENTS.md'), lines.join('\n'), 'utf8');
@@ -324,9 +327,20 @@ function syncInstallerMetadataAndSdk(cwd, targetDir, appConfig, syncIcons = true
     if (node_fs_1.default.existsSync(tauriConfPath)) {
         try {
             const conf = JSON.parse(node_fs_1.default.readFileSync(tauriConfPath, 'utf8'));
+            const pm = (0, config_1.detectPackageManager)(cwd);
             conf.productName = `${appConfig.appName} Setup`;
             conf.identifier = `${appConfig.identifier}.installer`;
             conf.version = appConfig.version;
+            if (conf.build && typeof conf.build === 'object') {
+                if (typeof conf.build.beforeDevCommand === 'string' &&
+                    /^(bun|npm|pnpm|yarn)\s+run\s+dev$/.test(conf.build.beforeDevCommand.trim())) {
+                    conf.build.beforeDevCommand = `${pm} run dev`;
+                }
+                if (typeof conf.build.beforeBuildCommand === 'string' &&
+                    /^(bun|npm|pnpm|yarn)\s+run\s+build$/.test(conf.build.beforeBuildCommand.trim())) {
+                    conf.build.beforeBuildCommand = `${pm} run build`;
+                }
+            }
             if (conf.bundle) {
                 conf.bundle.active = false;
                 conf.bundle.targets = [];
@@ -433,12 +447,14 @@ async function runInit(options) {
     }
     const installCmd = pm === 'bun' ? 'bun install' : `${pm} install`;
     const runCmd = pm === 'bun' ? 'bun run' : `${pm} run`;
+    const execCmd = pm === 'bun' ? 'bunx' : 'npx';
     console.log(picocolors_1.default.green(`✔ Created tci.config.json & synced metadata (${appConfig.appName} v${appConfig.version})`));
     console.log(picocolors_1.default.green(`\n✔ Custom installer initialized successfully in ./installer/`));
     console.log(picocolors_1.default.cyan(`\nNext steps:`));
     console.log(`  1. ${picocolors_1.default.bold(`cd installer && ${installCmd}`)}`);
-    console.log(`  2. ${picocolors_1.default.bold(`${runCmd} installer:dev`)} (live UI preview with HMR & simulator)`);
-    console.log(`  3. ${picocolors_1.default.bold(`${runCmd} installer:build`)} (compile standalone setup .exe)\n`);
+    console.log(`  2. ${picocolors_1.default.bold(`${runCmd} installer:dev`)} (browser HMR preview with mock simulator)`);
+    console.log(`     ${picocolors_1.default.gray('or')} ${picocolors_1.default.bold(`${execCmd} tci dev --tauri`)} (native Tauri window in TCI_DRY_RUN=1 sandbox)`);
+    console.log(`  3. ${picocolors_1.default.bold(`${runCmd} installer:build`)} (compile standalone *-Setup.exe)\n`);
 }
 function copyDirSync(src, dest, includeDist = false) {
     node_fs_1.default.mkdirSync(dest, { recursive: true });

@@ -19,10 +19,22 @@ async function runDev(options = {}) {
         process.exit(1);
     }
     const pm = (0, config_1.detectPackageManager)(installerDir);
+    const installHint = pm === 'bun' ? 'bun install' : `${pm} install`;
+    if (!node_fs_1.default.existsSync(node_path_1.default.join(installerDir, 'node_modules'))) {
+        console.error(picocolors_1.default.red(`❌ Missing dependencies in '${node_path_1.default.relative(cwd, installerDir) || 'installer'}/node_modules'.`));
+        console.error(picocolors_1.default.yellow(`Run '${picocolors_1.default.bold(`cd ${appConfig.uiRoot || './installer'} && ${installHint}`)}' first, then re-run this command.`));
+        process.exit(1);
+    }
     if (options.native || options.tauri) {
+        const tauriCli = (0, exec_1.resolveTauriCliCommand)([installerDir, cwd]);
+        if (!tauriCli) {
+            console.error(picocolors_1.default.red('❌ Tauri CLI not found (checked local node_modules/.bin/tauri, PATH, and cargo tauri).'));
+            console.error(picocolors_1.default.yellow(`Install it with '${picocolors_1.default.bold(pm === 'bun' ? 'bun add -d @tauri-apps/cli' : `${pm} install -D @tauri-apps/cli`)}' or '${picocolors_1.default.bold('cargo install tauri-cli')}'.`));
+            process.exit(1);
+        }
         console.log(picocolors_1.default.cyan(`\n🚀 Starting native installer window in ${picocolors_1.default.bold('DRY-RUN SANDBOX')} mode...`));
-        console.log(picocolors_1.default.gray(`Registry writes are isolated under HKCU\\Software\\tci-sandbox. Changes in installer/src update live.\n`));
-        await (0, exec_1.runProcess)('cargo', ['tauri', 'dev'], {
+        console.log(picocolors_1.default.gray(`Using Tauri CLI (${tauriCli.source}${tauriCli.version ? `: ${tauriCli.version}` : ''}). Registry writes are isolated under HKCU\\Software\\tci-sandbox.\n`));
+        await (0, exec_1.runProcess)(tauriCli.command, [...tauriCli.prefixArgs, 'dev'], {
             cwd: installerDir,
             env: {
                 TCI_DRY_RUN: '1',

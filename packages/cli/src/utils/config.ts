@@ -21,10 +21,20 @@ export interface TciCertificateConfig {
 export interface TciUserConfig {
   template?: string;
   productName?: string;
+  /** @deprecated Alias for `productName` */
+  appName?: string;
   identifier?: string;
+  /** @deprecated Alias for `identifier` */
+  appId?: string;
   version?: string;
   publisher?: string;
   mainBinaryName?: string;
+  /** @deprecated Alias for `mainBinaryName` */
+  executableName?: string;
+  /** @deprecated Alias for `ui.root` */
+  uiRoot?: string;
+  /** @deprecated Alias for `install.mode` */
+  installMode?: 'perUser' | 'perMachine' | 'both';
   obfuscate?: boolean;
   certificates?: TciCertificateConfig[];
   ui?: {
@@ -269,12 +279,20 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
     }
   }
 
-  if (userConfig.productName) appName = userConfig.productName;
+  if (userConfig.productName || userConfig.appName) {
+    appName = userConfig.productName || userConfig.appName!;
+  }
   if (userConfig.version) version = userConfig.version;
-  if (userConfig.identifier) identifier = userConfig.identifier;
+  if (userConfig.identifier || userConfig.appId) {
+    identifier = userConfig.identifier || userConfig.appId!;
+  }
   if (userConfig.publisher) publisher = userConfig.publisher;
-  if (userConfig.mainBinaryName) cargoBinName = userConfig.mainBinaryName;
-  if (userConfig.install?.mode) installMode = userConfig.install.mode;
+  if (userConfig.mainBinaryName || userConfig.executableName) {
+    cargoBinName = userConfig.mainBinaryName || userConfig.executableName!;
+  }
+  if (userConfig.install?.mode || userConfig.installMode) {
+    installMode = userConfig.install?.mode || userConfig.installMode!;
+  }
   if (userConfig.install?.shortcuts?.startMenuFolder) {
     startMenuFolder = userConfig.install.shortcuts.startMenuFolder;
   }
@@ -315,7 +333,7 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
     : appName.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
   const cleanExeName = baseExe.endsWith('.exe') ? baseExe : `${baseExe}.exe`;
 
-  const uiRoot = userConfig.ui?.root || './installer';
+  const uiRoot = userConfig.ui?.root || userConfig.uiRoot || './installer';
   const uiOutDir = userConfig.ui?.outDir || path.join(uiRoot, 'dist');
   const outputDir = userConfig.output || './dist';
 

@@ -218,16 +218,32 @@ async function runCert(action = 'check', target, options = {}) {
     }
     if (mode === 'verify') {
         if (!target) {
-            console.error(picocolors_1.default.red('❌ Missing executable path. Usage: tci cert verify <setup.exe>'));
+            console.error(picocolors_1.default.red('❌ Missing target path. Usage: tci cert verify <setup.exe | certificate.cer>'));
             process.exit(1);
         }
-        const absExe = node_path_1.default.resolve(process.cwd(), target);
-        if (!node_fs_1.default.existsSync(absExe)) {
-            console.error(picocolors_1.default.red(`❌ File not found: ${absExe}`));
+        const absTarget = node_path_1.default.resolve(process.cwd(), target);
+        if (!node_fs_1.default.existsSync(absTarget)) {
+            console.error(picocolors_1.default.red(`❌ File not found: ${absTarget}`));
             process.exit(1);
         }
-        const info = (0, sfx_1.inspectSfxExecutable)(absExe);
-        console.log(picocolors_1.default.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absExe}\n`));
+        const ext = node_path_1.default.extname(absTarget).toLowerCase();
+        const isCertFile = ext === '.cer' || ext === '.crt' || ext === '.pem' || ext === '.der';
+        if (isCertFile) {
+            const parsed = parseCertificateFile(absTarget);
+            console.log(picocolors_1.default.green(`\n✔ Certificate verified: ${absTarget}\n`));
+            if (parsed.subject)
+                console.log(`  Subject:            ${parsed.subject}`);
+            if (parsed.issuer)
+                console.log(`  Issuer:             ${parsed.issuer}`);
+            if (parsed.validTo)
+                console.log(`  Valid To:           ${parsed.validTo}`);
+            console.log(`  Format:             ${parsed.format} X.509`);
+            console.log(`  SHA-256 Thumbprint: ${picocolors_1.default.green(parsed.sha256Thumbprint)}`);
+            console.log(`  SHA-1 Thumbprint:   ${picocolors_1.default.gray(parsed.sha1Thumbprint)}\n`);
+            return;
+        }
+        const info = (0, sfx_1.inspectSfxExecutable)(absTarget);
+        console.log(picocolors_1.default.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absTarget}\n`));
         console.log(`  File Size:            ${info.fileSizeBytes} bytes`);
         console.log(`  TCI SFX Footer:       ${info.hasFooter
             ? picocolors_1.default.green(info.isV3Signed

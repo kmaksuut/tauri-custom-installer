@@ -1,6 +1,10 @@
 # Tauri Custom Installer (`tci`)
 
-Build fast, customizable, web-powered **Windows Self-Extracting (SFX) installers** for **Tauri v2** applications—without NSIS, Inno Setup, or WebView bootstrapper bloat.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-green.svg)](./SECURITY.md)
+[![LLMs](https://img.shields.io/badge/AI-llms.txt-purple.svg)](./llms.txt)
+
+Build fast, customizable, web-powered **Windows Self-Extracting (SFX V3) installers** for **Tauri v2** applications—without NSIS, Inno Setup, or WebView bootstrapper bloat.
 
 > [!NOTE]
 > `tauri-custom-installer` replaces legacy script-based installers with a compact Tauri v2 SFX runtime stub (`tci-runtime.exe`), streaming `.tar.zst` / `.zip` decompression, native Win32 OS integration (zero runtime PowerShell/shell-outs), strict-CSP release UI obfuscation, Ed25519-signed SFX V3 / SHA-256 CTR armoring, full-lifecycle transactional rollback, and browser-based hot-reload previewing.
@@ -36,7 +40,7 @@ Traditional installers run rigid 1990s scripts (NSIS) or download massive 100MB+
 3. **Embedded Custom Protocol**: The installer UI loads over `tci://localhost/` directly from RAM without touching the hard drive.
 4. **Authoritative Trust Boundary**: Rust core enforces all security invariants. Malicious frontend IPC tampering cannot alter installation targets or registry keys.
 5. **Streaming Zero-Copy Extraction**: Gigabytes of files decompress in streaming chunks ($O(1)$ RAM usage) with automatic transactional rollback on error.
-6. **Zero Shell-Out Windows Integration**: Desktop shortcuts (`IShellLinkW`), directory dialogs (`IFileOpenDialog`), certificate store enrollment (`CryptoAPI`), and Add/Remove Programs registry entries execute natively without spawning `powershell.exe` or `cmd.exe`.
+6. **Zero Shell-Out Windows Integration**: Desktop shortcuts (`IShellLinkW`), directory dialogs (`IFileOpenDialog`), UAC elevation & external links (`ShellExecuteW`), certificate store enrollment (`CryptoAPI`), and Add/Remove Programs registry entries execute natively without spawning `powershell.exe`, `cmd.exe`, `certutil.exe`, or `rundll32.exe`.
 7. **Clean Uninstaller**: Writes `<install_dir>\uninstall.exe` without copying the payload, preserving the custom UI for seamless uninstallation and delayed self-deletion.
 
 ---
@@ -55,75 +59,118 @@ Run `init` inside your Tauri v2 project and pick the framework you love:
 
 ---
 
-## 🚀 Step-by-Step: Adding to an Existing Tauri Project
+## 🚀 Step-by-Step: Adding to an Existing Tauri v2 Project
 
 `tauri-custom-installer` has first-class support for **Bun**, **npm**, **pnpm**, and **yarn**. Bun delivers sub-second scaffolding and bundling.
 
-### Step 1: Scaffold Installer UI (Example: Svelte Template)
+### Prerequisites
+
+- **Bun** `>= 1.1` or **Node.js** `>= 18` (`20+` recommended)
+- **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC Build Tools
+- **Tauri v2 CLI**: `@tauri-apps/cli` in your project (`bun add -d @tauri-apps/cli` / `npm install -D @tauri-apps/cli`) **or** `cargo-tauri` (`cargo install tauri-cli`) — required for `tci dev --tauri` and full app builds
+- **Optional (Authenticode signing)**: Windows SDK containing `signtool.exe`
+
+### Step 1: Install CLI & Scaffold Installer UI (Example: Svelte Template)
 
 Run from your Tauri v2 project root:
 
 ```bash
-# Using Bun:
-bunx @tauri-custom-installer/cli init --template svelte
+# Recommended: add the CLI to your project devDependencies so `bunx tci ...` works reliably
+bun add -d @tauri-custom-installer/cli@latest
+# or with npm:
+# npm install -D @tauri-custom-installer/cli@latest
+
+# Scaffold the installer UI (example: Svelte 5)
+bunx @tauri-custom-installer/cli@latest init --template svelte
 
 # Or using npx:
-npx @tauri-custom-installer/cli init --template svelte
+npx @tauri-custom-installer/cli@latest init --template svelte
 
-# Or choose any other template (react, futuristic-3d / 3d, vue, vanilla):
-# bunx @tauri-custom-installer/cli init --template futuristic-3d
-# bunx @tauri-custom-installer/cli init --template react
+# Other templates (react [default], futuristic-3d / 3d, vue, vanilla):
+# bunx @tauri-custom-installer/cli@latest init --template futuristic-3d
+# bunx @tauri-custom-installer/cli@latest init --template react
 ```
 
 This command automatically:
-- Creates an `./installer` folder with your chosen template.
-- Generates `tci.config.json` in your project root.
-- Adds `installer:dev` and `installer:build` helper scripts to your root `package.json`.
-- Updates `.gitignore` to prevent secret leaks (`certs/`, `*.pfx`, `*.key`, `.tci/`).
+- Creates an `./installer` folder with your chosen template (including `src-tauri/` wired to `tauri-custom-installer-core`).
+- Generates `tci.config.json` in your project root and adapts `beforeDevCommand` / `beforeBuildCommand` to your package manager (`bun`, `npm`, `pnpm`, or `yarn`).
+- Adds `installer:dev`, `installer:build`, `installer:upgrade`, and `installer:clean` helper scripts to your root `package.json`.
+- Updates `.gitignore` to prevent secret leaks (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `.tci/`, `.payload_staging/`).
 
-### Step 2: Install Dependencies & Preview with Hot-Reload
+### Step 2: Install Installer Dependencies & Check Environment
 
 ```bash
-# Navigate to installer directory and install dependencies:
+# 1. Install the installer frontend dependencies
 cd installer
 bun install      # or: npm install
+cd ..
 
-# Start the Vite development server with mock API simulator:
-bun run dev      # or: npm run dev
-# (or from project root: bunx tci dev / npx tci dev)
+# 2. Verify toolchain, Tauri CLI, runtime stub, and config sync
+bunx tci check   # or: npx tci check
 ```
 
-Append query parameters in your browser URL to test every possible edge case:
-- `http://localhost:5173/?scenario=success` — Normal clean install flow.
-- `http://localhost:5173/?scenario=app_running` — App process currently running; tests PID killer prompt.
-- `http://localhost:5173/?scenario=already_installed_upgrade` — Existing installation detected; upgrade flow.
-- `http://localhost:5173/?scenario=insufficient_space` — Simulates disk space failure.
-- `http://localhost:5173/?scenario=uninstall` — Previews the uninstaller view.
+### Step 3: Develop & Preview (Browser HMR or Native `--tauri` Sandbox)
 
-> [!TIP]
-> **Native Windows Sandbox Mode**:
-> To test the real native Windows window instead of the browser:
-> ```bash
-> bunx tci dev --tauri
-> # or:
-> npx tci dev --tauri
-> ```
-> This opens a native window in **Safe Sandbox Mode (`TCI_DRY_RUN=1`)** where registry writes are isolated under `HKCU\Software\tci-sandbox` without modifying system settings.
+#### Option A: Browser HMR Preview (Fastest UI iteration)
 
-### Step 3: Build Standalone Windows Installer (`-Setup.exe`)
+```bash
+# From your project root:
+bunx tci dev            # or: bun run installer:dev / npx tci dev
+```
+
+Open your template's local Vite URL and append `?scenario=<name>` to test every edge case without compiling Rust:
+- **Template dev ports**: `react` & `futuristic-3d` → `http://localhost:1421`, `vanilla` → `http://localhost:1422`, `svelte` → `http://localhost:1423`, `vue` → `http://localhost:1424`.
+- `?scenario=success` — Normal clean install flow.
+- `?scenario=app_running` — App process currently running; tests PID termination prompt.
+- `?scenario=already_installed_upgrade` — Existing installation detected; upgrade flow.
+- `?scenario=insufficient_space` — Simulates disk space failure.
+- `?scenario=uninstall` — Previews the uninstaller view.
+
+#### Option B: Native Windows Sandbox Mode (`bunx tci dev --tauri`)
+
+To preview the **real frameless native Windows installer window** with live Rust IPC and HMR:
+
+```bash
+# From your project root (requires @tauri-apps/cli or cargo-tauri + installer/node_modules):
+bunx tci dev --tauri
+# or with npm:
+npx tci dev --tauri
+```
+
+What `tci dev --tauri` does automatically:
+1. Checks that `./installer/node_modules` is installed and resolves your Tauri CLI automatically (`node_modules/.bin/tauri.exe` from Bun, `tauri.cmd` from npm/pnpm/yarn, global `tauri`, or `cargo tauri`).
+2. Starts Vite in `./installer` for instant frontend hot-reload and compiles `./installer/src-tauri` (first run builds Rust dependencies; subsequent runs reuse incremental artifacts).
+3. Sets **`TCI_DRY_RUN=1` (Safe Sandbox Mode)** so:
+   - All Windows Registry writes are redirected to `HKCU\Software\tci-sandbox\...` instead of touching real Add/Remove Programs or `Run` keys.
+   - Bundled CryptoAPI certificate enrollment runs format/thumbprint verification as a safe no-op without modifying Windows certificate stores.
+
+### Step 4: (Recommended) Generate Ed25519 Keypair for SFX V3 & Build (`-Setup.exe`)
+
+For production releases, generate an Ed25519 publisher signing keypair so `tci-runtime` cryptographically verifies your manifest, UI, and payload sections before opening the window:
+
+```bash
+# Generates ./certs/tci-signing.key.pem (keep secret!) and ./certs/tci-signing.pub.hex
+bunx tci cert keygen
+
+# Point tci build to your private key (or configure sign.ed25519PrivateKeyPath in tci.config.json)
+# PowerShell:
+$env:TCI_SIGNING_PRIVATE_KEY = Get-Content -Raw ./certs/tci-signing.key.pem
+```
+
+Now build the standalone Windows installer:
 
 ```bash
 # Using Bun:
-bunx tci build
+bunx tci build            # or: bun run installer:build
 
 # Using npm / npx:
-npx tci build
+npx tci build             # or: npm run installer:build
 
-# Or via package.json script:
-bun run installer:build   # or: npm run installer:build
+# Verify the resulting SFX V3 signature, hashes, and Authenticode layout:
+bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ```
 
-This compiles your Tauri app, obfuscates the frontend JavaScript, applies SFX V3 Ed25519 signing + SHA-256 CTR armoring (or V2 armoring when unkeyed), verifies certificates, and outputs your final installer to `dist/<AppName>-Setup-<version>-<arch>.exe`.
+When an Ed25519 key is configured, `tci build` automatically derives the public key and compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` and `TCI_REQUIRE_PINNED_V3=1` (failing closed unless `--allow-unpinned` is passed). Output artifacts are written to `dist/<AppName>-Setup-<version>-<arch>.exe`.
 
 ---
 
@@ -138,7 +185,7 @@ There are **two completely different certificate workflows** in Windows installe
 │   • Mechanism: Uses signtool.exe via tci.config.json `sign` configuration.              │
 │   • Result: The output YourApp-Setup.exe carries an Authenticode PKCS#7 signature.      │
 └─────────────────────────────────────────────────────────────────────────────────────────┘
-┌─────────────────────────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────────────────────┐
 │ Workflow 2: Windows Certificate Store Enrollment (Bundling & Installing CA certs)       │
 │   • Purpose: Installs private Root CAs or publisher certificates on the user's PC.      │
 │   • Mechanism: Native Win32 CryptoAPI via tci.config.json `certificates` array.         │
@@ -171,18 +218,21 @@ my-tauri-app/
 
 Code signing proves your application's authenticity and prevents Windows SmartScreen from displaying the blue *"Windows protected your PC / Unknown Publisher"* prompt.
 
-#### Method A: Local Development & Testing (Self-Signed PFX)
+#### Method A: Local Development & Testing (Self-Signed Certificate)
 1. **Verify `signtool.exe` availability:**
    ```bash
-   npx @tauri-custom-installer/cli cert check
+   bunx tci cert check
    ```
-   *(Locates `signtool.exe` in Windows Kits 10/11 or Visual Studio tools automatically).*
+   *(Locates `signtool.exe` in Windows Kits 10/11 automatically).*
 
-2. **Generate a local test certificate and password:**
-   ```bash
-   npx @tauri-custom-installer/cli cert generate --out-dir ./certs --subject "My Dev Certificate"
+2. **Generate a local test `.pfx` for `signtool.exe` (Windows PowerShell):**
+   ```powershell
+   $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=My Dev Certificate" -CertStoreLocation Cert:\CurrentUser\My
+   $pwd = ConvertTo-SecureString -String "dev-password" -Force -AsPlainText
+   New-Item -ItemType Directory -Force -Path ./certs | Out-Null
+   Export-PfxCertificate -Cert $cert -FilePath ./certs/dev-cert.pfx -Password $pwd
    ```
-   This generates `./certs/dev-cert.pfx` and `./certs/dev-cert.cer` and displays a temporary random password.
+   *(For testing Workflow 2 bundled X.509 `.cer` enrollment without PowerShell/OpenSSL, run `bunx tci cert generate --out-dir ./certs --subject "My Dev Cert"`, which emits a DER `.cer` + PKCS#8 `.key.pem` using Node built-in `crypto`.)*
 
 3. **Configure `tci.config.json`:**
    ```jsonc
@@ -198,8 +248,8 @@ Code signing proves your application's authenticity and prevents Windows SmartSc
 4. **Set environment variable and build:**
    ```powershell
    # Windows PowerShell
-   $env:TCI_PFX_PASSWORD = "your-password-here"
-   npx @tauri-custom-installer/cli build
+   $env:TCI_PFX_PASSWORD = "dev-password"
+   bunx tci build
    ```
 
 #### Method B: Production Signing with Hardware Token / Store Thumbprint (EV Cert)
@@ -241,14 +291,15 @@ If your application requires target Windows machines to trust an internal CA, lo
 
 2. **Inspect and verify its SHA-256 thumbprint:**
    ```bash
-   npx @tauri-custom-installer/cli cert verify ./certs/my-root-ca.cer
+   bunx tci cert verify ./certs/my-root-ca.cer
+   # (or: bunx tci cert check ./certs/my-root-ca.cer)
    ```
    *Output example:*
    ```text
    ✔ Certificate verified: ./certs/my-root-ca.cer
-     Subject: CN=Acme Internal Root CA, O=Acme Corp
-     Format:  ASN.1 DER X.509
-     SHA-256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+     Subject:            CN=Acme Internal Root CA, O=Acme Corp
+     Format:             DER X.509
+     SHA-256 Thumbprint: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
    ```
 
 3. **Declare it in `tci.config.json`:**
@@ -259,16 +310,18 @@ If your application requires target Windows machines to trust an internal CA, lo
          "path": "./certs/my-root-ca.cer",
          "store": "TrustedPublisher", // Options: "Root" | "TrustedPublisher" | "CA" | "My"
          "scope": "currentUser",      // "currentUser" (No UAC prompt) or "localMachine" (Requires Admin)
-         "sha256Thumbprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+         "sha256Thumbprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+         "removeOnUninstall": true,   // Optional: remove enrolled cert on uninstall
+         "allowRootCa": false         // Required to be true only when store === "Root"
        }
      ]
    }
    ```
 
 #### How the Bundled Installation Works:
-1. **At Build Time (`tci build`)**: The CLI parses the certificate, verifies that its SHA-256 digest matches `sha256Thumbprint`, stages it into `.tci/certs/`, and embeds it into the armored SFX `manifest.json`.
+1. **At Build Time (`tci build`)**: The CLI parses the certificate, **requires** a 64-character `sha256Thumbprint` pin on release builds (`MISSING_THUMBPRINT` if omitted), verifies the digest matches, stages it into `.tci/certs/`, and embeds it into the armored SFX `manifest.json`.
 2. **At Install Time (on the target PC)**: Rust core (`packages/core/src/certs.rs`):
-   - Re-verifies the certificate's ASN.1 DER structure and pinned SHA-256 thumbprint.
+   - Re-verifies the certificate's ASN.1 DER structure and pinned SHA-256 thumbprint via handle-verified `safe_open_read`.
    - Rejects any file path attempting path traversal (`..`) or NTFS junction/symlink escapes.
    - Enrolls the certificate directly via native Win32 CryptoAPI functions (`CertOpenStore` and `CertAddEncodedCertificateToStore`).
    - Spawns **zero** subprocesses (`powershell.exe` or `certutil.exe` are never used).
@@ -280,17 +333,17 @@ If your application requires target Windows machines to trust an internal CA, lo
 
 | Command | Alias | What It Does |
 | --- | --- | --- |
-| `tci init` | — | Scaffold installer UI template, `tci.config.json`, and `.gitignore` rules |
-| `tci dev` | — | Launch browser HMR simulator or native sandboxed window (`--tauri`) |
-| `tci build` | — | Package single-file SFX V3 signed / V2 armored Windows `-Setup.exe` |
-| `tci cert check` | — | Locate Windows SDK `signtool.exe` |
-| `tci cert generate` | — | Create local self-signed `.pfx` / `.cer` certificate for development |
-| `tci cert keygen` | — | Generate Ed25519 publisher signing keypair for SFX V3 |
-| `tci cert verify <file>` | — | Inspect SFX V1/V2/V3 footer, Ed25519 signature, or certificate SHA-256 |
-| `tci winget` | — | Generate WinGet submission YAML manifests (`winget-pkgs`) |
-| `tci upgrade` | `update` | Synchronize client SDK and installer template to latest version |
-| `tci clean` | — | Clean intermediate staging artifacts (`.tci/`, `.payload_staging/`) |
-| `tci check` | `doctor` | Verify Rust toolchain, Tauri CLI, and signing prerequisites |
+| `tci init [-t template] [-m mode] [-y] [-f]` | — | Scaffold installer UI template, `tci.config.json`, scripts, and `.gitignore` rules |
+| `tci dev [--tauri]` | — | Launch browser HMR simulator or native sandboxed Tauri window (`--tauri`, `TCI_DRY_RUN=1`) |
+| `tci build [--release\|--debug] [--arch] [--skip-app-build] [--allow-unpinned] [--dry-run]` | — | Package single-file SFX V3 Ed25519-signed / V2 armored Windows `-Setup.exe` |
+| `tci cert check [cert.cer]` | — | Locate Windows SDK `signtool.exe` and optionally inspect certificate thumbprint |
+| `tci cert generate [--out-dir] [--subject]` | — | Create self-signed `.cer` + `.key.pem` dev certificate via Node `crypto` |
+| `tci cert keygen [--out-dir]` | — | Generate Ed25519 publisher signing keypair for SFX V3 |
+| `tci cert verify <setup.exe \| cert.cer>` | — | Inspect SFX V1/V2/V3 footer & Ed25519 signature, or verify X.509 `.cer`/`.crt`/`.pem` thumbprint |
+| `tci winget [-o ./winget] [--url <url>]` | — | Generate WinGet submission YAML manifest (`winget-pkgs`) |
+| `tci upgrade [--reset-ui] [--dry-run]` | `update` | Synchronize client SDK, core crate, and installer metadata to latest version |
+| `tci clean [--all] [--dry-run]` | — | Clean intermediate staging artifacts (`.tci/`, `.payload_staging/`, `dist/`) |
+| `tci check` | `doctor` | Verify Node, Bun, Rust, Tauri CLI (local/global/cargo), `tci-runtime.exe`, and config sync |
 
 ---
 
@@ -298,27 +351,53 @@ If your application requires target Windows machines to trust an internal CA, lo
 
 ```jsonc
 {
-  "appName": "Acme Studio",
-  "appId": "com.acme.studio",
+  "template": "svelte",
+  "productName": "Acme Studio",
+  "identifier": "com.acme.studio",
   "version": "1.0.0",
   "publisher": "Acme Software Inc.",
-  "executableName": "acme-studio.exe",
-  "uiRoot": "./installer",
-  "installMode": "perUser", // "perUser" | "perMachine" | "both"
-  "obfuscate": true,        // Strips sourcemaps, encodes JS strings, enables SFX CTR armor
+  "mainBinaryName": "acme-studio.exe",
+  "obfuscate": true, // Strips sourcemaps, encodes JS strings, externalizes tci-guard.js, enables SFX CTR armor
+  "ui": {
+    "root": "./installer",
+    "outDir": "./installer/dist"
+  },
+  "install": {
+    "mode": "perUser", // "perUser" | "perMachine" | "both"
+    "defaultDir": null,
+    "allowDowngrade": false,
+    "shortcuts": {
+      "desktop": true,
+      "startMenu": true,
+      "startMenuFolder": "Acme"
+    },
+    "autostart": "ask", // "ask" | "always" | "never"
+    "runAfterInstall": true,
+    "license": "./LICENSE",
+    "addToPath": false
+  },
+  "compression": "zstd", // "zstd" | "zip"
   "certificates": [
     {
       "path": "./certs/root-ca.cer",
       "store": "TrustedPublisher",
       "scope": "currentUser",
-      "sha256Thumbprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "sha256Thumbprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "removeOnUninstall": true,
+      "allowRootCa": false
     }
   ],
   "sign": {
+    // Authenticode PE code signing (signtool.exe)
     "pfxPath": "./certs/codesign.pfx",
     "passwordEnv": "TCI_PFX_PASSWORD",
-    "timestampUrl": "http://timestamp.digicert.com"
-  }
+    "timestampUrl": "http://timestamp.digicert.com",
+    // SFX V3 Ed25519 manifest & runtime pinning
+    "ed25519PrivateKeyPath": "./certs/tci-signing.key.pem",
+    "ed25519PrivateKeyEnv": "TCI_SIGNING_PRIVATE_KEY",
+    "ed25519PublicKeyHex": "64-hex-chars-from-tci-cert-keygen"
+  },
+  "output": "./dist"
 }
 ```
 
@@ -353,6 +432,13 @@ npm run orchestrate:verify
 
 ---
 
+## 🔒 Security & Supply-Chain Transparency
+
+- **Supported Releases**: Always use the latest patch release (`>= 0.3.2`). Earlier versions (`<= 0.3.0`) have known security advisories (`TCI-01`–`TCI-07`) — see [`SECURITY.md`](./SECURITY.md) for the full advisory table, architectural defenses, and private vulnerability reporting instructions.
+- **Provenance**: Published npm packages (`@tauri-custom-installer/cli` and `@tauri-custom-installer/client`) are released via **npm Trusted Publishing (GitHub Actions OIDC)** with cryptographic SLSA provenance attestations.
+
+---
+
 ## 📄 License
 
-MIT © [kmaksuut](https://github.com/kmaksuut)
+[MIT](./LICENSE) © [kmaksuut](https://github.com/kmaksuut) & Tauri Custom Installer Contributors

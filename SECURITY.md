@@ -8,9 +8,10 @@ Only the latest patch release (`>= 0.3.1` / `master`) receives active security p
 
 | Version | Status | Known Advisories & Remediation |
 | --- | --- | --- |
-| **`>= 0.3.1`** | ✅ **Supported** | Fixes `TCI-01`–`TCI-07` and RustSec/Bun supply-chain advisories (`zip 9.9.0`, `ed25519-dalek 3.0.0`, `cross-spawn ^7.1.2`). |
-| **`0.3.0`** | ❌ **Unsupported — Upgrade to `>= 0.3.1`** | Affected by `TCI-01` (elevated cleanup worker `%TEMP%` race), `TCI-02` (`rundll32.exe` binary planting), `TCI-03` (unpinned CLI runtime by default), `TCI-04` (extractor/hook TOCTOU), `TCI-05` (PID-reuse termination race), `TCI-06` (updater `latest.json` SHA-256 in `signature`), plus `zip 2.6.1` and `cross-spawn 7.0.6`. |
-| **`< 0.3.0` (`0.2.0`, `0.2.1`)** | ❌ **Unsupported — Upgrade to `>= 0.3.1`** | Affected by all `0.3.0` advisories plus missing SFX V3 Ed25519 signing, missing ownership-verified uninstall/transactional rollback, and `script-src 'unsafe-inline'` CSP. |
+| **`>= 0.3.2` (latest)** | ✅ **Supported** | Includes all `TCI-01`–`TCI-07` security fixes, RustSec/Bun dependency upgrades, CLI entrypoint fix (`bin/tci.js`), and npm Trusted Publishing (OIDC SLSA provenance). |
+| **`0.3.1`** | ⚠️ **Upgrade recommended** | Contains all `TCI-01`–`TCI-07` security fixes; upgrade to `>= 0.3.2` for the `npx`/`tci` CLI entrypoint fix. |
+| **`0.3.0`** | ❌ **Unsupported — Upgrade to `>= 0.3.2`** | Affected by `TCI-01` (elevated cleanup worker `%TEMP%` race), `TCI-02` (`rundll32.exe` binary planting), `TCI-03` (unpinned CLI runtime by default), `TCI-04` (extractor/hook TOCTOU), `TCI-05` (PID-reuse termination race), `TCI-06` (updater `latest.json` SHA-256 in `signature`), plus `zip 2.6.1` and `cross-spawn 7.0.6`. |
+| **`< 0.3.0` (`0.2.0`, `0.2.1`)** | ❌ **Unsupported — Upgrade to `>= 0.3.2`** | Affected by all `0.3.0` advisories plus missing SFX V3 Ed25519 signing, missing ownership-verified uninstall/transactional rollback, and `script-src 'unsafe-inline'` CSP. |
 
 ## Architectural Security Controls
 
@@ -58,10 +59,16 @@ Instead, use GitHub's **Private Vulnerability Reporting** feature on `kmaksuut/t
 
 ## Automated Security Auditing
 
-Contributors and CI can run repository security, UI parity, secret-hygiene, and diff audits locally:
+Contributors and CI run repository security, UI parity, secret-hygiene, diff, and dependency audits:
 
 ```bash
 npm run orchestrate:audit
 npm run orchestrate:audit:ui
 npm run orchestrate:audit:diff
+cargo audit
+bun audit --audit-level=high
 ```
+
+## License
+
+This project is licensed under the [MIT License](./LICENSE).

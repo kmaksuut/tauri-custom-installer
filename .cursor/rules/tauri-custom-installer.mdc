@@ -6,18 +6,20 @@ alwaysApply: true
 
 # Tauri Custom Installer Rules
 
-1. **Follow `AGENTS.md`**: Keep architecture, Single-File SFX boundaries, and template parity aligned with root `AGENTS.md`.
-2. **Rust Core (`packages/core/src/*.rs`)**:
-   - Read privileged app metadata from `get_authoritative_manifest()`, not frontend IPC parameters.
-   - Use Win32 COM (`shortcuts.rs`) and `winreg` (`registry.rs`); never shell out to `powershell`, `cmd.exe`, or `wscript`.
+1. **Follow `AGENTS.md` & `llms-full.txt`**: Keep architecture, Single-File SFX V3 boundaries, and template parity aligned with root `AGENTS.md`.
+2. **Rust Core (`packages/core/src/*.rs`, `packages/core/build.rs`)**:
+   - Read privileged app metadata from `get_authoritative_manifest()`, never frontend IPC parameters; fail closed in release builds.
+   - Use Win32 COM (`shortcuts.rs`), Shell `ShellExecuteW` (`commands.rs`), CryptoAPI (`certs.rs`), and `winreg` (`registry.rs`); never shell out to `powershell`, `cmd.exe`, `wscript`, `cscript`, `certutil`, or `rundll32`.
    - Maintain backward compatibility (`#[serde(default)]`) on `InstallManifest` and `InstalledFileEntry` in `models.rs`.
-   - Guard archive extraction (`extractor.rs`), uninstaller cleanup (`uninstaller.rs`), and declarative hooks (`commands.rs`) with `sanitize_archive_entry_path` and `is_reparse_point`.
+   - Use handle-verified `safe_fs` primitives (`safe_create_dir_all`, `safe_create_file`, `safe_open_read`, `lock_verified_executable`, `create_restricted_directory`, `safe_remove_file`) and `sanitize_archive_entry_path` / `is_reparse_point` across extraction, hooks, certificates, and uninstallation.
+   - Preserve handle-retained `GetProcessTimes` verification in `process.rs`, `InstallTransaction` rollback in `transaction.rs`, mandatory certificate SHA-256 thumbprint pinning (`MISSING_THUMBPRINT`), and `TCI_DRY_RUN=1` sandbox isolation (`HKCU\Software\tci-sandbox\...`).
+   - Never add `script-src 'unsafe-inline'` to CSP in `lib.rs`, `packages/runtime/tauri.conf.json`, or any template `tauri.conf.json`.
 3. **TypeScript CLI & SDK (`packages/cli`, `packages/client`)**:
-   - Use `getCliRootDir()` in `packages/cli/src/commands/init.ts` for packaged assets (`templates/`, `vendor/`).
-   - Use `splitCommandLine()` in `packages/cli/src/utils/exec.ts` instead of `.split(/\s+/)` when parsing user commands.
-   - Preserve backwards compatibility on `tci.config.json` and support `tci upgrade`, `tci clean`, and `tci check`.
+   - Use `getCliRootDir()` (`init.ts`) for packaged assets (`templates/`, `vendor/`), `resolveTauriCliCommand()` (`exec.ts`) for Tauri CLI discovery (`tauri.exe`, `tauri.cmd`, `tauri`, `cargo tauri`), and `splitCommandLine()` when parsing user commands.
+   - Preserve `bin/tci.js` invoking `createProgram().parse(process.argv)` and keep auto-pinned SFX V3 runtime builds (`TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1`) fail-closed unless `--allow-unpinned` is passed.
+   - Keep `tci.config.json` backwards-compatible and support `tci init`, `dev [--tauri]`, `build`, `cert`, `winget`, `upgrade`, `clean`, and `check`.
 4. **UI Templates (`templates/*`)**:
    - Use `@tauri-custom-installer/client` (`InstallerApi` / `createInstallerStore`).
-   - Always validate paths via `validateInstallPath`, check running processes via `checkRunning`, and display clear errors.
+   - Always validate paths via `validateInstallPath`, check running processes via `checkRunning` (passing `process_ids` to `killRunning`), handle `ELEVATION_REQUIRED` / `requestElevation()` when applicable, and display clear error/recovery states.
 5. **Continuous Verification**:
-   - After edits, run `node scripts/orchestrate.mjs all` (or `npm run orchestrate`) to verify cleanliness, manifest sync, audit checks, builds, tests, and `npm pack --dry-run` hygiene.
+   - After edits, run `npm run orchestrate`, `cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings`, `cargo audit`, and `bun audit --audit-level=high`.

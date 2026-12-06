@@ -46,7 +46,8 @@ Installers:
 ManifestType: singleton
 ManifestVersion: 1.6.0
 `;
-    const outFile = node_path_1.default.resolve(cwd, options.out || node_path_1.default.join(outputDist, `${appConfig.identifier}.winget.yaml`));
+    const targetDir = options.outDir ? node_path_1.default.resolve(cwd, options.outDir) : outputDist;
+    const outFile = node_path_1.default.resolve(cwd, options.out || node_path_1.default.join(targetDir, `${appConfig.identifier}.winget.yaml`));
     node_fs_1.default.mkdirSync(node_path_1.default.dirname(outFile), { recursive: true });
     node_fs_1.default.writeFileSync(outFile, manifestYaml, 'utf8');
     console.log(picocolors_1.default.green(`\n✔ Generated WinGet manifest: ${picocolors_1.default.bold(outFile)}\n`));

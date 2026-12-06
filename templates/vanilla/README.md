@@ -18,29 +18,31 @@ npx @tauri-custom-installer/cli init --template vanilla
 
 ### 2. Install & Start Development Server
 
-Start the Vite dev server and inspect the simulated wizard in your browser:
+Install frontend dependencies and launch either the browser HMR simulator (`http://localhost:1422`) or the native Tauri dry-run window (`TCI_DRY_RUN=1`):
 
 ```bash
-# Using Bun:
-cd installer && bun install
-bun run dev
+# 1. Install installer dependencies
+cd installer && bun install    # or: npm install
+cd ..
 
-# Or using npm:
-cd installer && npm install
-npm run dev
+# 2a. Browser HMR simulator (http://localhost:1422)
+bunx tci dev                   # or: npx tci dev
+
+# 2b. Native Windows Tauri window in safe sandbox mode (TCI_DRY_RUN=1)
+bunx tci dev --tauri           # or: npx tci dev --tauri
 ```
 
 ### 3. Build Production Installer
 
 ```bash
-# Using Bun:
-bunx tci build
+# Optional (recommended): generate Ed25519 keypair for SFX V3 publisher signing
+bunx tci cert keygen
 
-# Or using npx:
-npx tci build
+# Build standalone Windows Setup.exe
+bunx tci build                 # or: npx tci build
 ```
 
-Append `?scenario=<name>` to test different states without building a Rust binary:
+Append `?scenario=<name>` at `http://localhost:1422/?scenario=<name>` to test different states without building a Rust binary:
 
 - `?scenario=success` — Standard clean install flow.
 - `?scenario=app_running` — Simulates target executable active with running PIDs.

@@ -11,7 +11,13 @@ import {
   syncAppIconsToInstaller,
 } from '../src/commands/build';
 import { runClean } from '../src/commands/clean';
-import { splitCommandLine, escapeCmdBatchArg } from '../src/utils/exec';
+import { runWinget } from '../src/commands/winget';
+import { detectAppConfig } from '../src/utils/config';
+import {
+  escapeCmdBatchArg,
+  resolveTauriCliCommand,
+  splitCommandLine,
+} from '../src/utils/exec';
 import { createPayloadArchiveDetailed } from '../src/utils/archiver';
 import { obfuscateUiBundleDirectory } from '../src/utils/obfuscator';
 import {
@@ -328,5 +334,77 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(initOut).toContain('Custom installer initialized successfully');
     expect(fs.existsSync(path.join(appDir, 'tci.config.json'))).toBe(true);
     expect(fs.existsSync(path.join(appDir, 'installer', 'src', 'App.svelte'))).toBe(true);
+
+    // Verify cert verify works for X.509 .cer files too
+    const certDir = path.join(appDir, 'certs');
+    const generated = generateDevCertificate(certDir, 'CLI Verify Test');
+    const certVerifyOut = execFileSync('node', [cliBin, 'cert', 'verify', generated.cerPath], {
+      cwd: appDir,
+      encoding: 'utf8',
+    });
+    expect(certVerifyOut).toContain(generated.sha256Thumbprint);
+  });
+
+  it('resolves local Tauri CLI binaries across installer and parent project directories', () => {
+    const projectDir = makeTempDir('tci-cli-tauri-resolve-');
+    const installerDir = path.join(projectDir, 'installer');
+    const binDir = path.join(projectDir, 'node_modules', '.bin');
+    fs.mkdirSync(installerDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const binName = process.platform === 'win32' ? 'tauri.exe' : 'tauri';
+    const fakeBin = path.join(binDir, binName);
+    fs.writeFileSync(fakeBin, '');
+
+    const resolved = resolveTauriCliCommand([installerDir, projectDir]);
+    expect(resolved).not.toBeNull();
+    expect(resolved?.source).toBe('local');
+    expect(resolved?.command).toBe(fakeBin);
+    expect(resolved?.prefixArgs).toEqual([]);
+  });
+
+  it('respects --out-dir and --url in runWinget and supports legacy config aliases', () => {
+    const projectDir = makeTempDir('tci-cli-winget-');
+    fs.writeFileSync(
+      path.join(projectDir, 'tci.config.json'),
+      JSON.stringify(
+        {
+          appName: 'Legacy Alias App',
+          appId: 'com.legacy.alias',
+          version: '2.1.0',
+          executableName: 'legacy-app.exe',
+          uiRoot: './custom-installer',
+          installMode: 'perMachine',
+        },
+        null,
+        2
+      )
+    );
+
+    const cfg = detectAppConfig(projectDir);
+    expect(cfg.appName).toBe('Legacy Alias App');
+    expect(cfg.identifier).toBe('com.legacy.alias');
+    expect(cfg.executableName).toBe('legacy-app.exe');
+    expect(cfg.uiRoot).toBe('./custom-installer');
+    expect(cfg.installMode).toBe('perMachine');
+
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(projectDir);
+      runWinget({
+        outDir: './winget-out',
+        url: 'https://example.com/releases/Legacy-Alias-App-Setup-2.1.0-x64.exe',
+      });
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    const outYaml = path.join(projectDir, 'winget-out', 'com.legacy.alias.winget.yaml');
+    expect(fs.existsSync(outYaml)).toBe(true);
+    const yamlText = fs.readFileSync(outYaml, 'utf8');
+    expect(yamlText).toContain('Scope: machine');
+    expect(yamlText).toContain(
+      'InstallerUrl: https://example.com/releases/Legacy-Alias-App-Setup-2.1.0-x64.exe'
+    );
   });
 });

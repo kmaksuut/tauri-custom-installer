@@ -290,16 +290,33 @@ export async function runCert(
 
   if (mode === 'verify') {
     if (!target) {
-      console.error(pc.red('❌ Missing executable path. Usage: tci cert verify <setup.exe>'));
+      console.error(
+        pc.red('❌ Missing target path. Usage: tci cert verify <setup.exe | certificate.cer>')
+      );
       process.exit(1);
     }
-    const absExe = path.resolve(process.cwd(), target);
-    if (!fs.existsSync(absExe)) {
-      console.error(pc.red(`❌ File not found: ${absExe}`));
+    const absTarget = path.resolve(process.cwd(), target);
+    if (!fs.existsSync(absTarget)) {
+      console.error(pc.red(`❌ File not found: ${absTarget}`));
       process.exit(1);
     }
-    const info = inspectSfxExecutable(absExe);
-    console.log(pc.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absExe}\n`));
+
+    const ext = path.extname(absTarget).toLowerCase();
+    const isCertFile = ext === '.cer' || ext === '.crt' || ext === '.pem' || ext === '.der';
+    if (isCertFile) {
+      const parsed = parseCertificateFile(absTarget);
+      console.log(pc.green(`\n✔ Certificate verified: ${absTarget}\n`));
+      if (parsed.subject) console.log(`  Subject:            ${parsed.subject}`);
+      if (parsed.issuer) console.log(`  Issuer:             ${parsed.issuer}`);
+      if (parsed.validTo) console.log(`  Valid To:           ${parsed.validTo}`);
+      console.log(`  Format:             ${parsed.format} X.509`);
+      console.log(`  SHA-256 Thumbprint: ${pc.green(parsed.sha256Thumbprint)}`);
+      console.log(`  SHA-1 Thumbprint:   ${pc.gray(parsed.sha1Thumbprint)}\n`);
+      return;
+    }
+
+    const info = inspectSfxExecutable(absTarget);
+    console.log(pc.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absTarget}\n`));
     console.log(`  File Size:            ${info.fileSizeBytes} bytes`);
     console.log(
       `  TCI SFX Footer:       ${

@@ -2,55 +2,67 @@
 
 > Build modern, web-powered Windows Self-Extracting (SFX V3) installers for Tauri v2 applications using React, Svelte 5, Vue 3, Three.js, or Vanilla TypeScript—without NSIS, Inno Setup, or WebView bootstrapper bloat.
 
-Tauri Custom Installer (`v0.3.0`) separates untrusted WebView UI presentation from a security-hardened native Rust core (`packages/core`), delivering single-file `-Setup.exe` binaries with Ed25519-signed manifests (SFX V3), O(1) streaming `.tar.zst`/`.zip` extraction, full transactional rollback, native Win32 COM/CryptoAPI OS integration, and safe uninstallation.
+Tauri Custom Installer (`v0.3.2+`, MIT License) separates untrusted WebView UI presentation from a security-hardened native Rust core (`packages/core`), delivering single-file `-Setup.exe` binaries with Ed25519-signed manifests & compile-time runtime key pinning (SFX V3), O(1) streaming `.tar.zst`/`.zip` extraction, handle-verified filesystem & process safety, full transactional rollback, native Win32 COM/Shell/CryptoAPI OS integration, and safe uninstallation.
 
-## Quick Start
+## Quick Start (Bun & npm)
 
 ```bash
-# 1. Scaffold an installer UI inside your Tauri v2 project
-npx @tauri-custom-installer/cli init --template react
+# 1. Add CLI to your Tauri v2 project (recommended) and scaffold an installer UI
+bun add -d @tauri-custom-installer/cli@latest
+bunx tci init --template svelte
 
-# 2. Preview in browser HMR simulator (or native dry-run sandbox with --tauri)
-npx @tauri-custom-installer/cli dev
+# 2. Install installer UI dependencies and verify environment
+cd installer && bun install && cd ..
+bunx tci check
 
-# 3. Generate an Ed25519 publisher signing keypair for SFX V3
-npx @tauri-custom-installer/cli cert keygen
+# 3a. Preview in browser HMR simulator (ports: react/3d :1421, vanilla :1422, svelte :1423, vue :1424)
+bunx tci dev
 
-# 4. Build standalone Windows Setup.exe
-npx @tauri-custom-installer/cli build
+# 3b. Preview real native Windows window in safe dry-run sandbox (TCI_DRY_RUN=1 -> HKCU\Software\tci-sandbox)
+bunx tci dev --tauri
+
+# 4. (Recommended) Generate Ed25519 publisher signing keypair for SFX V3 auto-pinning
+bunx tci cert keygen
+
+# 5. Build standalone Windows Setup.exe and verify its SFX V3 signature
+bunx tci build
+bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ```
 
-## Packages
+*(Every `bunx tci ...` command also works via `npx tci ...` or `npx @tauri-custom-installer/cli@latest ...`.)*
 
-- `tauri-custom-installer` (meta/bin package): Root CLI & monorepo distribution on npmjs.com
-- `@tauri-custom-installer/cli`: CLI toolkit (`tci init`, `dev`, `build`, `cert`, `upgrade`, `clean`, `winget`, `check`)
-- `@tauri-custom-installer/client`: Framework-agnostic SDK (`InstallerApi`, `createInstallerStore`, `MockInstallerDriver`, i18n/RTL, plus `/react`, `/svelte`, `/vue`, `/solid` adapters)
-- `tauri-custom-installer-core`: Rust core crate (`footer`, `safe_fs`, `extractor`, `transaction`, `uninstaller`, `registry`, `certs`, `shortcuts`, `process`, `disk`, `commands`)
-- `tci-runtime`: Prebuilt Tauri v2 SFX stub executable
+## Published Packages & Crates
+
+- `@tauri-custom-installer/cli` (published on npmjs.com via OIDC Trusted Publishing, bins `tci` and `tauri-custom-installer` via `bin/tci.js`): CLI toolkit (`init`, `dev`, `build`, `cert`, `upgrade`, `clean`, `winget`, `check`)
+- `@tauri-custom-installer/client` (published on npmjs.com via OIDC Trusted Publishing, ESM): Framework-agnostic SDK (`InstallerApi`, `createInstallerStore`, `MockInstallerDriver`, 11-locale i18n/RTL, plus `/react`, `/svelte`, `/vue`, `/solid` adapters)
+- `tauri-custom-installer-core` (`packages/core`): Rust core crate (`build.rs`, `footer`, `safe_fs`, `extractor`, `transaction`, `uninstaller`, `registry`, `certs`, `shortcuts`, `process`, `disk`, `commands`, `lib`)
+- `tci-runtime` (`packages/runtime`): Minimal prebuilt Tauri v2 SFX stub executable
 
 ## Documentation
 
-- [README](./README.md): Overview, mental model, certificates, code signing, and `tci.config.json` schema
-- [Architecture Deep-Dive](./docs/ARCHITECTURE.md): SFX V3 binary layout, Ed25519 signatures, and security trust boundaries
-- [Integration Guide](./docs/INTEGRATION_GUIDE.md): Step-by-step Tauri v2 setup and certificate enrollment
-- [Security Policy](./SECURITY.md): Security controls, threat boundaries, and automated audits
-- [CI/CD Guide](./docs/CI_CD.md): GitHub Actions release, Authenticode signing, and npm publishing
-- [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md): Add/Remove Programs, `App Paths`, file associations, URL schemes, and AUMID shortcuts
+- [README](./README.md): Mental model, Bun/npm setup, `tci dev --tauri`, certificates, code signing, and `tci.config.json` schema
+- [Architecture Deep-Dive](./docs/ARCHITECTURE.md): SFX V3 binary layout, Ed25519 signatures, `safe_fs`, and security trust boundaries
+- [Integration Guide](./docs/INTEGRATION_GUIDE.md): Step-by-step Tauri v2 setup, sandbox testing, updater `.sig`, and certificate enrollment
+- [Security Policy](./SECURITY.md): Supported versions (`>= 0.3.2`), `TCI-01`–`TCI-07` advisories, architectural defenses, and audit commands
+- [CI/CD Guide](./docs/CI_CD.md): GitHub Actions release, SFX V3 + Authenticode signing, and npm OIDC Trusted Publishing
+- [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md): Add/Remove Programs, `App Paths`, file associations, URL schemes, snapshots, and AUMID shortcuts
+- [Changelog](./CHANGELOG.md): Full release history
+- [License](./LICENSE): MIT License
 - [Full LLM Reference](./llms-full.txt): Complete single-file technical reference for AI coding agents
 
 ## Templates
 
-- `templates/react`: React 19 + Tailwind CSS + Lucide Icons
-- `templates/futuristic-3d`: Three.js WebGL + React + Web Audio SFX
-- `templates/svelte`: Svelte 5 Runes (`$state`)
-- `templates/vue`: Vue 3 Composition API (`<script setup lang="ts">`)
-- `templates/vanilla`: Zero-framework TypeScript/HTML/CSS
+- `templates/react` (port `1421`): React 19 + Tailwind CSS + Lucide Icons
+- `templates/futuristic-3d` (port `1421`, aliases `3d`, `gaming`, `three`, `threejs`): Three.js WebGL + React + Web Audio SFX
+- `templates/vanilla` (port `1422`): Zero-framework TypeScript/HTML/CSS
+- `templates/svelte` (port `1423`): Svelte 5 Runes (`$state`)
+- `templates/vue` (port `1424`): Vue 3 Composition API (`<script setup lang="ts">`)
 
 ## Security Invariants
 
-- **SFX V3 Ed25519 Verification**: Signed manifest + section map (`TCI_SFX_V3`) verified fail-closed before reading UI or metadata; stripped `uninstall.exe` preserves a valid `TCI_SFX_V3_UNINST` signature.
+- **SFX V3 Ed25519 Verification & Auto-Pinning**: Signed 360-byte footer (`TCI_SFX_V3`) verified fail-closed before reading UI or metadata; `tci build` automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (validated by `packages/core/build.rs`) unless `--allow-unpinned` is explicitly passed. SHA-256 CTR armoring is obfuscation, not confidentiality encryption.
 - **Release Fail-Closed**: Release builds disable external/env/cwd manifest and payload fallbacks and reject untrusted IPC paths on `launch_installed_app` and `kill_running`.
-- **Handle-Verified Filesystem Safety**: `safe_fs` prevents NTFS junction/reparse-point traversal and TOCTOU races during extraction, stale upgrade cleanup, certificate loading, and uninstallation.
+- **Zero OS Shell-Outs**: Runtime uses Win32 COM (`IShellLinkW`, `IFileOpenDialog`), `ShellExecuteW` (`runas` & validated `http://`/`https://` URLs), and CryptoAPI (`CertOpenStore`); never spawns `powershell`, `cmd.exe`, `wscript`, `cscript`, `certutil`, or `rundll32`.
+- **Handle-Verified Filesystem, Cleanup Worker & Process Safety**: `safe_fs` enforces handle-relative containment (`safe_create_dir_all`, `safe_create_file`, `safe_open_read`, `lock_verified_executable`, `create_restricted_directory`, `safe_remove_file`); elevated cleanup workers run from `%ProgramData%\tci-cleanup` with restricted DACL; `process.rs` retains process handles and re-verifies image paths + `GetProcessTimes` before `TerminateProcess`.
 - **Full Installation Transaction**: `InstallTransaction` rolls back certificates, registry snapshots, shortcuts, auxiliary files, and extracted payload files on any post-extraction failure.
-- **Mandatory Certificate Pinning**: Certificate store enrollment requires a pinned 64-char SHA-256 thumbprint (`MISSING_THUMBPRINT` if omitted); `Root` store requires `allowRootCa: true`.
-- **Strict CSP**: Release UI bundles disallow `script-src 'unsafe-inline'` and externalize runtime guards into `tci-guard.js`.
+- **Mandatory Certificate Pinning & Strict CSP**: Certificate store enrollment requires a 64-char SHA-256 thumbprint (`MISSING_THUMBPRINT` if omitted) and `allowRootCa: true` for `Root`; release CSP blocks `script-src 'unsafe-inline'` and externalizes runtime guards into `tci-guard.js`.

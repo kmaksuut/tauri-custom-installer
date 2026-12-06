@@ -7,6 +7,7 @@ import { detectAppConfig } from '../utils/config';
 export interface WingetOptions {
   url?: string;
   out?: string;
+  outDir?: string;
 }
 
 export function runWinget(options: WingetOptions = {}): void {
@@ -52,9 +53,10 @@ ManifestType: singleton
 ManifestVersion: 1.6.0
 `;
 
+  const targetDir = options.outDir ? path.resolve(cwd, options.outDir) : outputDist;
   const outFile = path.resolve(
     cwd,
-    options.out || path.join(outputDist, `${appConfig.identifier}.winget.yaml`)
+    options.out || path.join(targetDir, `${appConfig.identifier}.winget.yaml`)
   );
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   fs.writeFileSync(outFile, manifestYaml, 'utf8');

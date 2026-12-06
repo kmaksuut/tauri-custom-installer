@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
 import { detectAppConfig, detectPackageManager } from '../utils/config';
-import { runProcess } from '../utils/exec';
+import { resolveTauriCliCommand, runProcess } from '../utils/exec';
 
 export interface DevOptions {
   native?: boolean;
@@ -21,17 +21,39 @@ export async function runDev(options: DevOptions = {}): Promise<void> {
   }
 
   const pm = detectPackageManager(installerDir);
+  const installHint = pm === 'bun' ? 'bun install' : `${pm} install`;
+
+  if (!fs.existsSync(path.join(installerDir, 'node_modules'))) {
+    console.error(pc.red(`❌ Missing dependencies in '${path.relative(cwd, installerDir) || 'installer'}/node_modules'.`));
+    console.error(
+      pc.yellow(
+        `Run '${pc.bold(`cd ${appConfig.uiRoot || './installer'} && ${installHint}`)}' first, then re-run this command.`
+      )
+    );
+    process.exit(1);
+  }
 
   if (options.native || options.tauri) {
+    const tauriCli = resolveTauriCliCommand([installerDir, cwd]);
+    if (!tauriCli) {
+      console.error(pc.red('❌ Tauri CLI not found (checked local node_modules/.bin/tauri, PATH, and cargo tauri).'));
+      console.error(
+        pc.yellow(
+          `Install it with '${pc.bold(pm === 'bun' ? 'bun add -d @tauri-apps/cli' : `${pm} install -D @tauri-apps/cli`)}' or '${pc.bold('cargo install tauri-cli')}'.`
+        )
+      );
+      process.exit(1);
+    }
+
     console.log(
       pc.cyan(`\n🚀 Starting native installer window in ${pc.bold('DRY-RUN SANDBOX')} mode...`)
     );
     console.log(
       pc.gray(
-        `Registry writes are isolated under HKCU\\Software\\tci-sandbox. Changes in installer/src update live.\n`
+        `Using Tauri CLI (${tauriCli.source}${tauriCli.version ? `: ${tauriCli.version}` : ''}). Registry writes are isolated under HKCU\\Software\\tci-sandbox.\n`
       )
     );
-    await runProcess('cargo', ['tauri', 'dev'], {
+    await runProcess(tauriCli.command, [...tauriCli.prefixArgs, 'dev'], {
       cwd: installerDir,
       env: {
         TCI_DRY_RUN: '1',

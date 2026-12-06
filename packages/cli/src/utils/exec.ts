@@ -1,4 +1,4 @@
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -156,6 +156,32 @@ export function tryExecOutput(
   cwd: string = process.cwd()
 ): string | null {
   try {
+    if (process.platform === 'win32') {
+      const resolved = resolveWindowsExecutable(command, process.env);
+      if (resolved.isBatch) {
+        const cmdLine = [
+          escapeCmdBatchArg(resolved.resolvedPath),
+          ...args.map(escapeCmdBatchArg),
+        ].join(' ');
+        const res = spawnSync(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', `"${cmdLine}"`],
+          {
+            cwd,
+            stdio: ['ignore', 'pipe', 'ignore'],
+            encoding: 'utf8',
+            shell: false,
+            windowsVerbatimArguments: true,
+          }
+        );
+        return res.status === 0 && typeof res.stdout === 'string' ? res.stdout.trim() : null;
+      }
+      return execFileSync(resolved.resolvedPath, args, {
+        cwd,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+      }).trim();
+    }
     return execFileSync(command, args, {
       cwd,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -164,6 +190,78 @@ export function tryExecOutput(
   } catch {
     return null;
   }
+}
+
+export interface ResolvedTauriCli {
+  command: string;
+  prefixArgs: string[];
+  source: 'local' | 'global' | 'cargo';
+  version?: string;
+}
+
+/**
+ * Resolves the Tauri CLI binary across local `node_modules/.bin` directories (supporting
+ * Windows `tauri.exe` created by Bun, `tauri.cmd` created by npm/pnpm/yarn, and POSIX `tauri`),
+ * global `PATH`, or `cargo tauri`.
+ */
+export function resolveTauriCliCommand(searchDirs: string[] = [process.cwd()]): ResolvedTauriCli | null {
+  const dirsToCheck: string[] = [];
+  const seen = new Set<string>();
+
+  for (const startDir of searchDirs) {
+    let curr = path.resolve(startDir);
+    while (curr && !seen.has(curr)) {
+      seen.add(curr);
+      dirsToCheck.push(curr);
+      const parent = path.dirname(curr);
+      if (parent === curr) break;
+      curr = parent;
+    }
+  }
+
+  const binNames =
+    process.platform === 'win32'
+      ? ['tauri.exe', 'tauri.cmd', 'tauri']
+      : ['tauri'];
+
+  for (const dir of dirsToCheck) {
+    for (const binName of binNames) {
+      const candidate = path.join(dir, 'node_modules', '.bin', binName);
+      if (fs.existsSync(candidate)) {
+        const version = tryExecOutput(candidate, ['-V'], dir) ?? undefined;
+        return {
+          command: candidate,
+          prefixArgs: [],
+          source: 'local',
+          version,
+        };
+      }
+    }
+  }
+
+  const probeDir = searchDirs[0] ? path.resolve(searchDirs[0]) : process.cwd();
+
+  const globalVersion = tryExecOutput('tauri', ['-V'], probeDir);
+  if (globalVersion) {
+    return {
+      command: 'tauri',
+      prefixArgs: [],
+      source: 'global',
+      version: globalVersion,
+    };
+  }
+
+  const cargoVersion = tryExecOutput('cargo', ['tauri', '-V'], probeDir);
+  if (cargoVersion) {
+    return {
+      command: 'cargo',
+      prefixArgs: ['tauri'],
+      source: 'cargo',
+      version: cargoVersion,
+    };
+  }
+
+  return null;
 }
 
 /**

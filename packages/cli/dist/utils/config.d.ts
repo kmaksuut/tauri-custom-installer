@@ -16,10 +16,20 @@ export interface TciCertificateConfig {
 export interface TciUserConfig {
     template?: string;
     productName?: string;
+    /** @deprecated Alias for `productName` */
+    appName?: string;
     identifier?: string;
+    /** @deprecated Alias for `identifier` */
+    appId?: string;
     version?: string;
     publisher?: string;
     mainBinaryName?: string;
+    /** @deprecated Alias for `mainBinaryName` */
+    executableName?: string;
+    /** @deprecated Alias for `ui.root` */
+    uiRoot?: string;
+    /** @deprecated Alias for `install.mode` */
+    installMode?: 'perUser' | 'perMachine' | 'both';
     obfuscate?: boolean;
     certificates?: TciCertificateConfig[];
     ui?: {

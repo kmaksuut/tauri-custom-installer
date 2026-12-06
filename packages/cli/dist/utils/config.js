@@ -176,18 +176,22 @@ function detectAppConfig(cwd = process.cwd()) {
             // ignore
         }
     }
-    if (userConfig.productName)
-        appName = userConfig.productName;
+    if (userConfig.productName || userConfig.appName) {
+        appName = userConfig.productName || userConfig.appName;
+    }
     if (userConfig.version)
         version = userConfig.version;
-    if (userConfig.identifier)
-        identifier = userConfig.identifier;
+    if (userConfig.identifier || userConfig.appId) {
+        identifier = userConfig.identifier || userConfig.appId;
+    }
     if (userConfig.publisher)
         publisher = userConfig.publisher;
-    if (userConfig.mainBinaryName)
-        cargoBinName = userConfig.mainBinaryName;
-    if (userConfig.install?.mode)
-        installMode = userConfig.install.mode;
+    if (userConfig.mainBinaryName || userConfig.executableName) {
+        cargoBinName = userConfig.mainBinaryName || userConfig.executableName;
+    }
+    if (userConfig.install?.mode || userConfig.installMode) {
+        installMode = userConfig.install?.mode || userConfig.installMode;
+    }
     if (userConfig.install?.shortcuts?.startMenuFolder) {
         startMenuFolder = userConfig.install.shortcuts.startMenuFolder;
     }
@@ -230,7 +234,7 @@ function detectAppConfig(cwd = process.cwd()) {
         ? cargoBinName
         : appName.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
     const cleanExeName = baseExe.endsWith('.exe') ? baseExe : `${baseExe}.exe`;
-    const uiRoot = userConfig.ui?.root || './installer';
+    const uiRoot = userConfig.ui?.root || userConfig.uiRoot || './installer';
     const uiOutDir = userConfig.ui?.outDir || node_path_1.default.join(uiRoot, 'dist');
     const outputDir = userConfig.output || './dist';
     return {

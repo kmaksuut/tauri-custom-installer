@@ -3,7 +3,7 @@ import path from 'node:path';
 import pc from 'picocolors';
 import { createPayloadArchiveDetailed, createZipArchive } from '../utils/archiver';
 import { type AppConfig, detectAppConfig, detectPackageManager } from '../utils/config';
-import { runProcess, splitCommandLine, tryExecOutput } from '../utils/exec';
+import { resolveTauriCliCommand, runProcess, splitCommandLine, tryExecOutput } from '../utils/exec';
 import { obfuscateUiBundleDirectory } from '../utils/obfuscator';
 import { buildSfxExecutable, extractRawEd25519PublicKey } from '../utils/sfx';
 import { findSignToolExecutable, parseCertificateFile } from './cert';
@@ -85,17 +85,12 @@ export async function resolveTauriUpdaterSignature(
     return undefined;
   }
 
-  const localTauriBin = fs.existsSync(path.join(cwd, 'node_modules', '.bin', 'tauri.cmd'))
-    ? path.join(cwd, 'node_modules', '.bin', 'tauri.cmd')
-    : fs.existsSync(path.join(cwd, 'node_modules', '.bin', 'tauri'))
-      ? path.join(cwd, 'node_modules', '.bin', 'tauri')
-      : null;
-
+  const tauriCli = resolveTauriCliCommand([cwd]);
   try {
-    if (localTauriBin) {
-      await runProcess(localTauriBin, ['signer', 'sign', setupExePath], { cwd });
-    } else if (tryExecOutput('cargo', ['tauri', '-V'], cwd)) {
-      await runProcess('cargo', ['tauri', 'signer', 'sign', setupExePath], { cwd });
+    if (tauriCli) {
+      await runProcess(tauriCli.command, [...tauriCli.prefixArgs, 'signer', 'sign', setupExePath], {
+        cwd,
+      });
     }
   } catch {
     return undefined;
@@ -471,6 +466,11 @@ export async function runBuild(options: BuildOptions): Promise<void> {
   // Step 3: Build installer frontend UI & pack ui.zip
   console.log(pc.blue(`\n[3/4] Building installer frontend UI...`));
   const installerPm = detectPackageManager(installerDir);
+  if (!fs.existsSync(path.join(installerDir, 'node_modules'))) {
+    throw new Error(
+      `Missing installer dependencies (${path.join(installerDir, 'node_modules')}). Run 'cd ${appConfig.uiRoot || './installer'} && ${installerPm} install' first.`
+    );
+  }
   await runProcess(installerPm, ['run', 'build'], { cwd: installerDir });
 
   const uiDistDir = path.resolve(cwd, appConfig.uiOutDir || path.join(installerDir, 'dist'));
@@ -653,23 +653,14 @@ export async function runBuild(options: BuildOptions): Promise<void> {
 async function buildMainTauriApp(
   cwd: string,
   mainTauriDir: string,
-  pm: string,
+  _pm: string,
   isRelease: boolean
 ): Promise<void> {
-  // Check if `@tauri-apps/cli` is installed in project or `cargo-tauri` is available
-  const hasLocalTauriCli =
-    fs.existsSync(path.join(cwd, 'node_modules', '.bin', 'tauri')) ||
-    fs.existsSync(path.join(cwd, 'node_modules', '.bin', 'tauri.cmd'));
-  const tauriArgs = ['tauri', 'build', '--no-bundle', ...(isRelease ? [] : ['--debug'])];
+  const tauriCli = resolveTauriCliCommand([cwd]);
+  const buildArgs = ['build', '--no-bundle', ...(isRelease ? [] : ['--debug'])];
 
-  if (hasLocalTauriCli) {
-    const runner = pm === 'bun' ? 'bunx' : 'npx';
-    await runProcess(runner, tauriArgs, { cwd });
-    return;
-  }
-
-  if (tryExecOutput('cargo', ['tauri', '-V'], cwd)) {
-    await runProcess('cargo', tauriArgs, { cwd });
+  if (tauriCli) {
+    await runProcess(tauriCli.command, [...tauriCli.prefixArgs, ...buildArgs], { cwd });
     return;
   }
 

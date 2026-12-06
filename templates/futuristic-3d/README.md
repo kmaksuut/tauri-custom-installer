@@ -20,29 +20,31 @@ npx @tauri-custom-installer/cli init --template futuristic-3d
 
 ### 2. Install & Start Development Server
 
-Launch the interactive 3D preview in your browser with Hot Module Replacement:
+Install frontend dependencies and launch either the browser HMR simulator (`http://localhost:1421`) or the native Tauri dry-run window (`TCI_DRY_RUN=1`):
 
 ```bash
-# Using Bun:
-cd installer && bun install
-bun run dev
+# 1. Install installer dependencies
+cd installer && bun install    # or: npm install
+cd ..
 
-# Or using npm:
-cd installer && npm install
-npm run dev
+# 2a. Browser HMR simulator (http://localhost:1421)
+bunx tci dev                   # or: npx tci dev
+
+# 2b. Native Windows Tauri window in safe sandbox mode (TCI_DRY_RUN=1)
+bunx tci dev --tauri           # or: npx tci dev --tauri
 ```
 
 ### 3. Build Production Installer
 
 ```bash
-# Using Bun:
-bunx tci build
+# Optional (recommended): generate Ed25519 keypair for SFX V3 publisher signing
+bunx tci cert keygen
 
-# Or using npx:
-npx tci build
+# Build standalone Windows Setup.exe
+bunx tci build                 # or: npx tci build
 ```
 
-Simulate installer states in browser dev mode using query parameters:
+Simulate installer states in browser dev mode at `http://localhost:1421/?scenario=<name>`:
 
 - `?scenario=success` — Watch the 3D core spin up through extraction stages.
 - `?scenario=app_running` — Triggers the active-process termination warning.

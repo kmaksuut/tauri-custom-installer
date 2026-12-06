@@ -6,8 +6,8 @@
     "access": "public"
   },
   "bin": {
-    "tci": "./packages/cli/dist/index.js",
-    "tauri-custom-installer": "./packages/cli/dist/index.js"
+    "tci": "./packages/cli/bin/tci.js",
+    "tauri-custom-installer": "./packages/cli/bin/tci.js"
   },
   "main": "./packages/cli/dist/index.js",
   "types": "./packages/cli/dist/index.d.ts",
@@ -49,16 +49,19 @@
     }
   },
   "files": [
+    "LICENSE",
     "AGENTS.md",
     "CLAUDE.md",
     "CHANGELOG.md",
     "SECURITY.md",
     "llms.txt",
     "llms-full.txt",
+    "packages/cli/bin",
     "packages/cli/dist",
     "packages/client/dist",
     "packages/client/package.json",
     "packages/core/Cargo.toml",
+    "packages/core/build.rs",
     "packages/core/src",
     "templates",
     "!**/node_modules/**",

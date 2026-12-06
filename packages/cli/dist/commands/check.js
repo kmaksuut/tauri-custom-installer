@@ -12,12 +12,23 @@ const exec_1 = require("../utils/exec");
 const init_1 = require("./init");
 function runCheck() {
     const cwd = process.cwd();
+    const appConfig = (0, config_1.detectAppConfig)(cwd);
+    const installerDir = node_path_1.default.resolve(cwd, appConfig.uiRoot || './installer');
     console.log(picocolors_1.default.cyan(`\n🔍 Checking system prerequisites & workspace health (tci v${(0, init_1.getCliPackageVersion)()})...\n`));
     checkTool('Node.js', 'node', ['-v'], true);
     checkTool('Bun', 'bun', ['-v'], false);
     checkTool('Rust / Cargo', 'cargo', ['-V'], true);
     checkTool('Rustc', 'rustc', ['-V'], true);
-    checkTool('Tauri CLI', 'cargo', ['tauri', '-V'], false);
+    const tauriCli = (0, exec_1.resolveTauriCliCommand)([installerDir, cwd]);
+    if (tauriCli) {
+        const label = tauriCli.version
+            ? `${tauriCli.version} (${tauriCli.source})`
+            : `${tauriCli.command} (${tauriCli.source})`;
+        console.log(picocolors_1.default.green(`✔ Tauri CLI: ${picocolors_1.default.gray(label)}`));
+    }
+    else {
+        console.log(picocolors_1.default.yellow(`⚠️  Tauri CLI: Not detected (optional for browser dev; required for --tauri)`));
+    }
     const cliRoot = (0, init_1.getCliRootDir)();
     const runtimeBin = node_path_1.default.join(cliRoot, 'vendor', 'runtime', 'tci-runtime.exe');
     if (node_fs_1.default.existsSync(runtimeBin)) {
@@ -27,11 +38,9 @@ function runCheck() {
         console.log(picocolors_1.default.yellow(`⚠️  Prebuilt tci-runtime.exe not bundled (will compile via Cargo on first build)`));
     }
     // Project diagnostics when executed inside an app workspace
-    const installerDir = node_path_1.default.join(cwd, 'installer');
     const tciConfigPath = node_path_1.default.join(cwd, 'tci.config.json');
     if (node_fs_1.default.existsSync(tciConfigPath) || node_fs_1.default.existsSync(installerDir)) {
         console.log(picocolors_1.default.cyan(`\n📦 Project Diagnostics (${cwd}):`));
-        const appConfig = (0, config_1.detectAppConfig)(cwd);
         console.log(picocolors_1.default.gray(`  Detected app: ${appConfig.appName} v${appConfig.version} (${appConfig.identifier})`));
         if (node_fs_1.default.existsSync(tciConfigPath)) {
             try {
@@ -110,6 +119,10 @@ function runCheck() {
         }
         if (!node_fs_1.default.existsSync(node_path_1.default.join(installerDir, 'AGENTS.md'))) {
             console.log(picocolors_1.default.gray(`  ℹ️  Tip: run \`tci upgrade\` to generate installer/AGENTS.md for AI assistance`));
+        }
+        if (node_fs_1.default.existsSync(installerDir) && !node_fs_1.default.existsSync(node_path_1.default.join(installerDir, 'node_modules'))) {
+            const pm = (0, config_1.detectPackageManager)(installerDir);
+            console.log(picocolors_1.default.yellow(`  ⚠️  Missing ${appConfig.uiRoot || './installer'}/node_modules — run \`cd ${appConfig.uiRoot || './installer'} && ${pm} install\``));
         }
         const stagingPath = node_path_1.default.join(installerDir, '.payload_staging');
         if (node_fs_1.default.existsSync(stagingPath)) {

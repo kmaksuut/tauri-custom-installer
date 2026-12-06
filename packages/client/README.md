@@ -1,10 +1,14 @@
 # @tauri-custom-installer/client
 
-Framework-agnostic TypeScript SDK, state store, localization engine, and framework adapters (**React**, **Svelte**, **Vue**, **Solid**) for building custom **Tauri v2** Windows installers.
+Framework-agnostic TypeScript SDK, state store, localization engine (11 locales + RTL), and framework adapters (**React**, **Svelte**, **Vue**, **Solid**) for building custom **Tauri v2** Windows installers.
 
 ## Installation
 
 ```bash
+# Using Bun:
+bun add @tauri-custom-installer/client
+
+# Using npm:
 npm install @tauri-custom-installer/client
 ```
 
@@ -36,15 +40,16 @@ if (!check.is_valid) {
 
 const running = await InstallerApi.checkRunning('my-app.exe', info.default_install_path);
 if (running.is_running) {
-  await InstallerApi.killRunning(running.pids, 'my-app.exe', info.default_install_path);
+  await InstallerApi.killRunning(running.process_ids, 'my-app.exe', info.default_install_path);
 }
 
 try {
-  await InstallerApi.startInstall(
+  await InstallerApi.startInstallation(
     {
       install_dir: info.default_install_path,
       create_desktop_shortcut: true,
       create_start_menu_shortcut: true,
+      auto_launch_on_startup: false,
       launch_after_install: true,
     },
     (progress) => {
@@ -53,13 +58,17 @@ try {
   );
 } catch (err) {
   const structured = parseStructuredError(err);
-  console.error(`[${structured.code}] ${structured.message}`);
+  if (structured.code === 'ELEVATION_REQUIRED') {
+    await InstallerApi.requestElevation();
+  } else {
+    console.error(`[${structured.code}] ${structured.message}`);
+  }
 }
 ```
 
 ### 2. Framework-Agnostic Store (`createInstallerStore`)
 
-Provides a complete reactive state machine covering install, upgrade, running-process recovery, uninstall, RTL/i18n, and license/path validation—usable from Vue, Svelte, Vanilla JS, or custom renderers.
+Provides a complete reactive state machine covering install, upgrade, running-process recovery, elevation (`ELEVATION_REQUIRED`), uninstall, RTL/i18n, and license/path validation—usable from Vue, Svelte, Vanilla JS, or custom renderers.
 
 ```ts
 import { createInstallerStore } from '@tauri-custom-installer/client';
@@ -88,14 +97,19 @@ See [`templates/react`](../../templates/react/README.md) and [`templates/futuris
 
 ## Browser Dev Simulator Scenarios
 
-When running outside a Tauri WebView (`vite dev`), `MockInstallerDriver` simulates Windows installer states automatically via `?scenario=` URL query parameters (or `store.setScenario(...)`):
+When running outside a Tauri WebView (`bunx tci dev`), `MockInstallerDriver` simulates Windows installer states automatically via `?scenario=` URL query parameters (or `store.setScenario(...)`):
 
 - `success` — Clean install sequence
-- `app_running` — Returns active PIDs from `checkRunning`
+- `app_running` — Returns active `process_ids` from `checkRunning`
 - `already_installed_upgrade` — Sets `action = 'upgrade'` with pre-existing version metadata
 - `insufficient_space` — Fails disk space validation cleanly
+- `permission_denied`, `slow_disk`, `repair`, `downgrade`, `corrupted_payload` — Edge-case error/recovery views
 - `uninstall` — Sets `is_uninstall_mode = true` to preview uninstall views
 
 ## Security Trust Model
 
-In packaged SFX builds, calling `InstallerApi.getSystemInfo(...)` returns `info.manifest` read directly from Rust core's verified `AppManifest` embedded inside the executable trailer. Production security decisions (installation paths allow-listing, hooks, certificates, registry entries) are enforced strictly by Rust (`packages/core`) and cannot be overridden by modified frontend JS payloads.
+In packaged SFX builds, calling `InstallerApi.getSystemInfo(...)` returns `info.manifest` read directly from Rust core's verified `AppManifest` embedded inside the executable trailer. Production security decisions (installation path allow-listing, hooks, certificates, registry entries, launch targets, process termination scopes) are enforced strictly by Rust (`packages/core`) and cannot be overridden by modified frontend JS payloads.
+
+## License
+
+[MIT](./LICENSE) © kmaksuut & Tauri Custom Installer Contributors

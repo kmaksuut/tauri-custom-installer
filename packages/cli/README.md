@@ -1,117 +1,147 @@
 # @tauri-custom-installer/cli
 
-Command-line toolkit (`tci` / `tauri-custom-installer`) for scaffolding, developing, signing, hardening, and packaging Single-File Windows SFX installers for **Tauri v2** applications—without NSIS or WiX.
+Command-line toolkit (`tci` / `tauri-custom-installer`) for scaffolding, developing, signing, hardening, and packaging Single-File Windows SFX V3/V2 installers for **Tauri v2** applications—without NSIS or WiX.
 
 ## Installation
 
-Install in your Tauri v2 workspace or run directly via `bunx` or `npx`:
+Install in your Tauri v2 workspace (recommended so `bunx tci ...` / `npx tci ...` works reliably) or run directly:
 
 ```bash
-# Using Bun:
-bun add -d @tauri-custom-installer/cli
-# Or run without global/local install:
-bunx @tauri-custom-installer/cli init
+# Using Bun (recommended):
+bun add -d @tauri-custom-installer/cli@latest
+# Or run without local install:
+bunx @tauri-custom-installer/cli@latest init --template svelte
 
 # Using npm:
-npm install -D @tauri-custom-installer/cli
-# Or run without global/local install:
-npx @tauri-custom-installer/cli init
+npm install -D @tauri-custom-installer/cli@latest
+# Or run without local install:
+npx @tauri-custom-installer/cli@latest init --template svelte
 ```
 
-Both `tci` and `tauri-custom-installer` bin aliases are exposed.
+Both `tci` and `tauri-custom-installer` bin aliases are exposed (`bin/tci.js`).
 
 ## CLI Commands
 
 ### `tci init`
 
-Scaffolds an installer UI directory (`./installer` by default), writes `tci.config.json`, adds certificate/secret ignore rules to `.gitignore`, and installs workspace dependencies.
+Scaffolds an installer UI directory (`./installer` by default), writes `tci.config.json`, adapts `installer/src-tauri/tauri.conf.json` commands (`beforeDevCommand` / `beforeBuildCommand`) to your package manager (`bun`, `npm`, `pnpm`, or `yarn`), adds helper scripts to `package.json`, and updates `.gitignore`.
 
 ```bash
-# Using Bun:
-bunx @tauri-custom-installer/cli init --template react
-bunx @tauri-custom-installer/cli init --template futuristic-3d
-bunx @tauri-custom-installer/cli init --template svelte
-bunx @tauri-custom-installer/cli init --template vue
-bunx @tauri-custom-installer/cli init --template vanilla
-
-# Using npm / npx:
-npx @tauri-custom-installer/cli init --template react
-npx @tauri-custom-installer/cli init --template futuristic-3d
-npx @tauri-custom-installer/cli init --template svelte
-npx @tauri-custom-installer/cli init --template vue
-npx @tauri-custom-installer/cli init --template vanilla
+bunx tci init --template react
+bunx tci init --template futuristic-3d
+bunx tci init --template svelte
+bunx tci init --template vue
+bunx tci init --template vanilla
 ```
 
 - **Template aliases**: `3d`, `gaming`, `gaming-3d`, `three`, `threejs`, `futuristic` resolve cleanly to `futuristic-3d`.
-- **Scopes**: Choose default install scope (`perUser`, `perMachine`, or `both`) interactively or via `--scope`.
+- **Flags**:
+  - `-t, --template <type>` — UI starter template
+  - `-n, --name <appName>` — Override application display name
+  - `-m, --mode <scope>` — Default install scope: `perUser` (default), `perMachine`, or `both`
+  - `-y, --yes` — Skip interactive prompts
+  - `-f, --force` — Overwrite existing `./installer` directory
 
-### `tci dev`
+After `init`, install the installer UI dependencies:
 
-Launches the installer UI dev server with Hot Module Replacement and the `@tauri-custom-installer/client` browser simulator (`?scenario=success|app_running|already_installed_upgrade|insufficient_space|uninstall`), or runs the live native Tauri dry-run window (`TCI_DRY_RUN=1`) backed by an isolated `HKCU\Software\tci-sandbox` registry hive.
+```bash
+cd installer && bun install   # or: npm install
+```
+
+### `tci dev [--tauri]`
+
+- **Browser HMR simulator (`bunx tci dev`)**: Starts Vite in `./installer` (`react` / `futuristic-3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) with `@tauri-custom-installer/client` mock scenarios (`?scenario=success|app_running|already_installed_upgrade|insufficient_space|uninstall`).
+- **Native Windows sandbox (`bunx tci dev --tauri`)**: Automatically locates your local `@tauri-apps/cli` (`node_modules/.bin/tauri.exe` on Bun, `tauri.cmd` on npm/pnpm/yarn), global `tauri`, or `cargo tauri`, and launches the real frameless Tauri v2 window with **`TCI_DRY_RUN=1`** (registry writes isolated under `HKCU\Software\tci-sandbox\...` and CryptoAPI cert enrollment in validated no-op mode).
 
 ### `tci build`
 
-Compiles your Tauri application and installer frontend, stages certificates & payload archives, and produces a standalone Windows `<AppName>-Setup.exe` SFX executable:
+Compiles your Tauri application and installer frontend, stages certificates & payload archives, and produces a standalone Windows `dist/<AppName>-Setup-<version>-<arch>.exe` SFX executable:
 
-1. **Tauri & UI Build**: Builds your application payload (`.tar.zst` or `.zip`) and installer frontend bundle (`dist/`).
-2. **Release UI Obfuscation**: When `obfuscate !== false` (release builds), removes `.map` sourcemaps, strips comments, injects HTML guard metadata, and encodes JS string literals (`utils/obfuscator.ts`).
-3. **Certificate Staging & Pinning**: Validates configured `.cer`/`.crt` certificates (`certificates[]` in `tci.config.json`), verifies optional `sha256Thumbprint` pins, and stages them under `.tci/certs/`.
-4. **SFX V2 Cryptographic Armor**: Wraps `ui.zip` and embedded `manifest.json` using symmetric SHA-256 CTR-mode armoring (`TCI_SFX_V2`) bound to payload/UI SHA-256 digests and stub size (`utils/sfx.ts`).
-5. **Authenticode Code Signing**: Signs the assembled executable using `sign.command` (`signCommand`), local PFX (`sign.pfxPath` + `sign.passwordEnv`), or installed store thumbprint (`certificateThumbprint`) + RFC 3161 timestamping (`timestampUrl`) without exposing `/p` passwords in error logs.
+1. **Tauri & UI Build**: Compiles your main Tauri binary (`--skip-app-build` skips this step), streams payload files into `.tar.zst` or `.zip` in O(1) memory (`utils/archiver.ts`), and builds `./installer/dist`.
+2. **Release UI Obfuscation**: When `obfuscate !== false` on release builds, removes `.map` sourcemaps, strips comments, externalizes the strict-CSP runtime guard (`tci-guard.js`), and encodes JS string literals (`utils/obfuscator.ts`).
+3. **Certificate Staging & Mandatory Pinning**: Validates configured `.cer`/`.crt` certificates (`certificates[]` in `tci.config.json`), requires a matching 64-character `sha256Thumbprint` pin on release builds, and stages them under `.tci/certs/`.
+4. **SFX V3 Ed25519 Signing & Auto-Pinned Runtime**: When an Ed25519 key is configured (`sign.ed25519PrivateKeyPath` or `TCI_SIGNING_PRIVATE_KEY`), `tci build` derives the public key, compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (pass `--allow-unpinned` only to opt out), signs both `TCI_SFX_V3_SETUP` and `TCI_SFX_V3_UNINST` transcripts, and applies SHA-256 CTR armoring (obfuscation, not confidentiality encryption). Falls back to V2 CTR armoring when no Ed25519 key is configured.
+5. **Authenticode Code Signing & Updater `.sig`**: Signs the executable via `sign.command`, PFX (`sign.pfxPath` + `sign.passwordEnv`), or store thumbprint (`sign.certificateThumbprint`) + RFC 3161 timestamping (`timestampUrl`) while redacting `/p <secret>` on error. When `createUpdaterArtifacts` is enabled, resolves real Tauri minisign `.sig` signatures (`TAURI_SIGNING_PRIVATE_KEY`) for `dist/latest.json`.
+
+Flags: `-r, --release` (default), `-d, --debug`, `--skip-app-build`, `--arch <x64|arm64|x86>`, `--sign` / `--no-sign`, `--allow-unpinned`, `--dry-run`.
 
 ### `tci cert [action] [target]`
 
-Manages development code-signing certificates and certificate inspection:
-
-- `tci cert check` — Locates `signtool.exe` from installed Windows Kits / SDKs and validates signing readiness.
-- `tci cert generate` — Generates a self-signed `.pfx` + `.cer` development certificate using a temporary generated password saved outside version control.
-- `tci cert verify <path>` — Parses DER/PEM X.509 certificates or PFX bundles and prints SHA-256 thumbprint metadata for pinning in `tci.config.json`.
+- `tci cert check [cert.cer]` — Locates `signtool.exe` in PATH or Windows Kits 10/11 and optionally inspects an X.509 `.cer`/`.crt`/`.pem` file.
+- `tci cert generate [--out-dir ./certs] [--subject "..."]` — Generates a pure-Node self-signed DER `.cer` + PKCS#8 `.key.pem` test certificate and prints a ready-to-paste `tci.config.json` `certificates[]` snippet.
+- `tci cert keygen [--out-dir ./certs]` — Generates an Ed25519 SFX V3 publisher signing keypair (`tci-signing.key.pem` + `tci-signing.pub.hex`).
+- `tci cert verify <setup.exe | cert.cer>` — Inspects SFX V1/V2/V3 footers, Ed25519 signatures, runtime SHA-256, and Authenticode trailers on `.exe` files, **or** parses and prints SHA-256/SHA-1 thumbprints for `.cer`/`.crt`/`.pem` certificates.
 
 ### `tci upgrade` (alias: `update`)
 
-Checks and updates `@tauri-custom-installer/client` and workspace installer configuration cleanly to the latest CLI version.
+Synchronizes `@tauri-custom-installer/client`, `tauri-custom-installer-core`, `installer.config.json`, `Cargo.toml`, `tauri.conf.json`, `capabilities/`, `installer/AGENTS.md`, `.gitignore`, and root `package.json` scripts cleanly (`--reset-ui`, `--dry-run`, `-t <template>`).
 
 ### `tci clean`
 
-Removes temporary `.tci/`, `.payload_staging/`, staging archives, and intermediate build artifacts cleanly without touching source templates.
+Removes temporary `.tci/`, `installer/.payload_staging/`, `installer/src-tauri/payload/`, `installer/src-tauri/gen/`, and `installer/dist/` (`--all` also removes `installer/src-tauri/target` and `installer/node_modules`; supports `--dry-run`).
 
 ### `tci check` (alias: `doctor`)
 
-Verifies local Windows build readiness (`rustc`, `cargo`, Tauri CLI, `signtool.exe`, `tci.config.json` validity).
+Verifies Node.js, Bun, Rust/Cargo, Tauri CLI (local `node_modules/.bin`, PATH, or `cargo tauri`), prebuilt `tci-runtime.exe`, `installer/node_modules`, and `tci.config.json` sync.
 
 ### `tci winget`
 
-Generates **WinGet** (`winget-pkgs`) submission YAML manifests (version, installer, defaultLocale) from your `tci.config.json` and built `-Setup.exe` SHA-256 hash.
+Generates a **WinGet** (`winget-pkgs`) singleton manifest YAML from `tci.config.json` and the built `-Setup.exe` SHA-256 hash:
+
+```bash
+bunx tci winget -o ./winget --url https://github.com/org/repo/releases/download/v1.0.0/My-App-Setup-1.0.0-x64.exe
+```
 
 ## Configuration (`tci.config.json`)
 
 ```jsonc
 {
-  "appName": "My App",
-  "appId": "com.example.myapp",
+  "template": "svelte",
+  "productName": "My App",
+  "identifier": "com.example.myapp",
   "version": "1.0.0",
   "publisher": "Example Corp",
-  "executableName": "my-app.exe",
-  "installMode": "perUser",
+  "mainBinaryName": "my-app.exe",
   "obfuscate": true,
+  "ui": {
+    "root": "./installer",
+    "outDir": "./installer/dist"
+  },
+  "install": {
+    "mode": "perUser",
+    "shortcuts": { "desktop": true, "startMenu": true },
+    "autostart": "ask",
+    "runAfterInstall": true
+  },
+  "compression": "zstd",
   "certificates": [
     {
       "path": "./certs/company-root.cer",
       "store": "TrustedPublisher",
       "scope": "currentUser",
-      "sha256Thumbprint": "optional-64-char-sha256-hex"
+      "sha256Thumbprint": "64-char-sha256-hex-required-in-release",
+      "removeOnUninstall": true,
+      "allowRootCa": false
     }
   ],
   "sign": {
     "pfxPath": "./certs/codesign.pfx",
     "passwordEnv": "TCI_PFX_PASSWORD",
-    "timestampUrl": "http://timestamp.digicert.com"
-  }
+    "timestampUrl": "http://timestamp.digicert.com",
+    "ed25519PrivateKeyPath": "./certs/tci-signing.key.pem",
+    "ed25519PrivateKeyEnv": "TCI_SIGNING_PRIVATE_KEY",
+    "ed25519PublicKeyHex": "64-char-ed25519-pubkey-hex"
+  },
+  "output": "./dist"
 }
 ```
 
 ## Security & Operational Guarantees
 
-- **Zero Credential Leaks**: Command execution redacts `/p <secret>` arguments automatically on error (`utils/exec.ts`).
-- **Prebuilt Stub Fallback**: Bundles compressed `tci-runtime` metadata cleanly and locates Windows SDK tools automatically.
-- **Ignore Hygiene**: `tci init` updates `.gitignore` to exclude `certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, and `.tci/`.
+- **Zero Credential Leaks**: Command execution spawns native Windows `.exe` binaries with `shell: false`, escapes `.cmd`/`.bat` shims safely, and redacts `/p <secret>` arguments automatically on error (`utils/exec.ts`).
+- **Ignore Hygiene**: `tci init` updates `.gitignore` to exclude `certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `.tci/`, `installer/.payload_staging/`, and `installer/src-tauri/payload/`.
+- **Provenance**: Published to npmjs.com via GitHub Actions OIDC Trusted Publishing with SLSA provenance.
+
+## License
+
+[MIT](./LICENSE) © kmaksuut & Tauri Custom Installer Contributors

@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import { detectAppConfig } from '../utils/config';
-import { tryExecOutput } from '../utils/exec';
+import { detectAppConfig, detectPackageManager } from '../utils/config';
+import { resolveTauriCliCommand, tryExecOutput } from '../utils/exec';
 import { getCliPackageVersion, getCliRootDir } from './init';
 
 export function runCheck(): void {
   const cwd = process.cwd();
+  const appConfig = detectAppConfig(cwd);
+  const installerDir = path.resolve(cwd, appConfig.uiRoot || './installer');
+
   console.log(
     pc.cyan(
       `\n🔍 Checking system prerequisites & workspace health (tci v${getCliPackageVersion()})...\n`
@@ -17,7 +20,16 @@ export function runCheck(): void {
   checkTool('Bun', 'bun', ['-v'], false);
   checkTool('Rust / Cargo', 'cargo', ['-V'], true);
   checkTool('Rustc', 'rustc', ['-V'], true);
-  checkTool('Tauri CLI', 'cargo', ['tauri', '-V'], false);
+
+  const tauriCli = resolveTauriCliCommand([installerDir, cwd]);
+  if (tauriCli) {
+    const label = tauriCli.version
+      ? `${tauriCli.version} (${tauriCli.source})`
+      : `${tauriCli.command} (${tauriCli.source})`;
+    console.log(pc.green(`✔ Tauri CLI: ${pc.gray(label)}`));
+  } else {
+    console.log(pc.yellow(`⚠️  Tauri CLI: Not detected (optional for browser dev; required for --tauri)`));
+  }
 
   const cliRoot = getCliRootDir();
   const runtimeBin = path.join(cliRoot, 'vendor', 'runtime', 'tci-runtime.exe');
@@ -30,13 +42,11 @@ export function runCheck(): void {
   }
 
   // Project diagnostics when executed inside an app workspace
-  const installerDir = path.join(cwd, 'installer');
   const tciConfigPath = path.join(cwd, 'tci.config.json');
 
   if (fs.existsSync(tciConfigPath) || fs.existsSync(installerDir)) {
     console.log(pc.cyan(`\n📦 Project Diagnostics (${cwd}):`));
 
-    const appConfig = detectAppConfig(cwd);
     console.log(
       pc.gray(`  Detected app: ${appConfig.appName} v${appConfig.version} (${appConfig.identifier})`)
     );
@@ -127,6 +137,15 @@ export function runCheck(): void {
     if (!fs.existsSync(path.join(installerDir, 'AGENTS.md'))) {
       console.log(
         pc.gray(`  ℹ️  Tip: run \`tci upgrade\` to generate installer/AGENTS.md for AI assistance`)
+      );
+    }
+
+    if (fs.existsSync(installerDir) && !fs.existsSync(path.join(installerDir, 'node_modules'))) {
+      const pm = detectPackageManager(installerDir);
+      console.log(
+        pc.yellow(
+          `  ⚠️  Missing ${appConfig.uiRoot || './installer'}/node_modules — run \`cd ${appConfig.uiRoot || './installer'} && ${pm} install\``
+        )
       );
     }
 

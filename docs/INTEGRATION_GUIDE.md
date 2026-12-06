@@ -1,108 +1,162 @@
 # Integration Guide
 
-Integrate `tauri-custom-installer` into any **Tauri v2** desktop repository in minutes.
+Integrate `tauri-custom-installer` into any **Tauri v2** desktop repository in minutes. Both **Bun** (recommended for speed) and **npm / pnpm / yarn** are supported.
 
 ## 1. Prerequisites
 
-- **Node.js** `>= 20` (or **Bun** `>= 1.1`)
-- **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC build tools
-- Optional (for Authenticode signing): Windows SDK containing `signtool.exe`
+- **Bun** `>= 1.1` or **Node.js** `>= 18` (`20+` recommended)
+- **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC Build Tools
+- **Tauri v2 CLI**: `@tauri-apps/cli` (`bun add -d @tauri-apps/cli` / `npm install -D @tauri-apps/cli`) or `cargo-tauri` (`cargo install tauri-cli`) — required for `tci dev --tauri` and compiling your main Tauri binary
+- **Optional (Authenticode signing)**: Windows SDK containing `signtool.exe`
 
 Validate your local environment at any time:
 
 ```bash
-npx @tauri-custom-installer/cli check
+bunx @tauri-custom-installer/cli@latest check
+# or:
+npx @tauri-custom-installer/cli@latest check
 ```
 
-## 2. Scaffold an Installer UI
+## 2. Install CLI & Scaffold an Installer UI
 
-Inside your Tauri v2 project root, initialize one of the five supported templates (`react`, `futuristic-3d`, `svelte`, `vue`, or `vanilla`):
+Inside your Tauri v2 project root, install the CLI as a devDependency (so `bunx tci ...` / `npx tci ...` resolves locally) and initialize one of the five supported templates (`react`, `futuristic-3d`, `svelte`, `vue`, or `vanilla`):
 
 ```bash
-# React (default)
-npx @tauri-custom-installer/cli init
+# Install CLI locally (recommended)
+bun add -d @tauri-custom-installer/cli@latest
+# or: npm install -D @tauri-custom-installer/cli@latest
 
-# Interactive Three.js 3D UI
-npx @tauri-custom-installer/cli init --template futuristic-3d
+# Scaffold template (example: Svelte 5)
+bunx tci init --template svelte
 
-# Svelte 5 / Vue 3 / Vanilla TS
-npx @tauri-custom-installer/cli init --template svelte
-npx @tauri-custom-installer/cli init --template vue
-npx @tauri-custom-installer/cli init --template vanilla
+# Other templates:
+# bunx tci init --template react          # default
+# bunx tci init --template futuristic-3d  # aliases: 3d, gaming, three, threejs
+# bunx tci init --template vue
+# bunx tci init --template vanilla
 ```
 
 This creates:
-- `./installer/` (customizable Vite UI app + `src/installer.config.json`)
+- `./installer/` (customizable Vite UI app, `src/installer.config.json`, `src-tauri/` configured for your package manager, and `AGENTS.md`)
 - `./tci.config.json` (authoritative production installer configuration)
-- Safe `.gitignore` entries (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `.tci/`, `.payload_staging/`)
+- Root `package.json` scripts (`installer:dev`, `installer:build`, `installer:upgrade`, `installer:clean`)
+- Safe `.gitignore` entries (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `.tci/`, `installer/.payload_staging/`, `installer/src-tauri/payload/`)
+
+Then install the installer UI dependencies:
+
+```bash
+cd installer
+bun install   # or: npm install
+cd ..
+```
 
 ## 3. Configure `tci.config.json`
 
-Edit `tci.config.json` to customize metadata, install scope, bundled certificates, UI obfuscation, and Authenticode signing:
+Edit `tci.config.json` to customize metadata, install scope, bundled certificates, UI obfuscation, Ed25519 SFX V3 signing, and Authenticode code signing:
 
 ```jsonc
 {
-  "appName": "Acme Studio",
-  "appId": "com.acme.studio",
+  "template": "svelte",
+  "productName": "Acme Studio",
+  "identifier": "com.acme.studio",
   "version": "1.2.0",
   "publisher": "Acme Software Inc.",
-  "executableName": "acme-studio.exe",
-  "uiRoot": "./installer",
-  "installMode": "perUser",
+  "mainBinaryName": "acme-studio.exe",
   "obfuscate": true,
+  "ui": {
+    "root": "./installer",
+    "outDir": "./installer/dist"
+  },
+  "install": {
+    "mode": "perUser", // "perUser" | "perMachine" | "both"
+    "shortcuts": {
+      "desktop": true,
+      "startMenu": true,
+      "startMenuFolder": "Acme"
+    },
+    "autostart": "ask", // "ask" | "always" | "never"
+    "runAfterInstall": true,
+    "addToPath": false
+  },
+  "compression": "zstd", // "zstd" | "zip"
   "certificates": [
     {
       "path": "./certs/acme-ca.cer",
       "store": "TrustedPublisher",
       "scope": "currentUser",
-      "sha256Thumbprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      "sha256Thumbprint": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "removeOnUninstall": true,
+      "allowRootCa": false
     }
   ],
   "sign": {
     "pfxPath": "./certs/codesign.pfx",
     "passwordEnv": "TCI_PFX_PASSWORD",
-    "timestampUrl": "http://timestamp.digicert.com"
-  }
+    "timestampUrl": "http://timestamp.digicert.com",
+    "ed25519PrivateKeyPath": "./certs/tci-signing.key.pem",
+    "ed25519PrivateKeyEnv": "TCI_SIGNING_PRIVATE_KEY",
+    "ed25519PublicKeyHex": "64-hex-chars-from-tci-cert-keygen"
+  },
+  "output": "./dist"
 }
 ```
 
 ### Configuration Tips
-- **`obfuscate`**: Defaults to `true` on release builds (`tci build`). Removes sourcemaps, strips comments, encodes JS strings, and enables SHA-256 CTR SFX armoring (obfuscation, not confidentiality encryption). Pass `false` only when inspecting debug builds.
-- **`certificates`**: Bundles `.cer` / `.crt` files into `.tci/certs/` during packaging and installs them natively into Windows CryptoAPI stores (`Root`, `TrustedPublisher`, `CA`, or `My`) on install. Always pin `sha256Thumbprint` in production.
-- **Certificate Helpers**: Run `tci cert check` to verify Windows SDK `signtool.exe` availability, `tci cert generate` for local self-signed test certs, or `tci cert verify ./certs/acme-ca.cer` to inspect SHA-256 thumbprints.
+- **`obfuscate`**: Defaults to `true` on release builds (`tci build`). Removes sourcemaps, strips comments, externalizes the strict-CSP guard (`tci-guard.js`), encodes JS strings, and enables SHA-256 CTR SFX armoring *(obfuscation, not confidentiality encryption — never store secrets in UI bundles or manifests)*.
+- **`certificates`**: Bundles `.cer` / `.crt` files into `.tci/certs/` and installs them natively via Win32 CryptoAPI (`Root`, `TrustedPublisher`, `CA`, or `My`). A 64-character `sha256Thumbprint` pin is **mandatory** in release builds (`MISSING_THUMBPRINT` otherwise), and `store: "Root"` requires `"allowRootCa": true`.
+- **SFX V3 Ed25519 Pinning**: Run `bunx tci cert keygen` to generate `./certs/tci-signing.key.pem` and `./certs/tci-signing.pub.hex`. When configured in `sign` or `TCI_SIGNING_PRIVATE_KEY`, `tci build` automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` and `TCI_REQUIRE_PINNED_V3=1` so the runtime fails closed against tampered or untrusted binaries (pass `--allow-unpinned` only to opt out).
+- **Certificate Helpers**: Run `bunx tci cert check` for `signtool.exe`, `bunx tci cert generate` for local self-signed `.cer` + `.key.pem` test certs, `bunx tci cert keygen` for SFX V3 Ed25519 keys, or `bunx tci cert verify <cert.cer | setup.exe>` to inspect SHA-256 thumbprints and SFX signatures.
 
 ## 4. Develop & Test Your Installer UI
 
-Run the browser simulator with HMR:
+### Option A: Browser HMR Simulator (Fastest)
 
 ```bash
-npx @tauri-custom-installer/cli dev
+bunx tci dev
+# or: npx tci dev
 ```
 
-Exercise every workflow using URL query strings:
+Open your template's local dev server (`react` / `futuristic-3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) and exercise every workflow with query parameters:
 - `?scenario=success`
 - `?scenario=app_running`
 - `?scenario=already_installed_upgrade`
 - `?scenario=insufficient_space`
 - `?scenario=uninstall`
 
-## 5. Build, Sign & Clean Up
+### Option B: Native Windows Sandbox Window (`bunx tci dev --tauri`)
 
-Compile your Tauri application, stage payloads, armor/obfuscate UI sections, and emit `<AppName>-Setup.exe`:
+Preview the real native frameless Tauri v2 installer window with live Rust IPC and hot-reloading UI:
 
 ```bash
-npx @tauri-custom-installer/cli build
+bunx tci dev --tauri
+# or: npx tci dev --tauri
 ```
+
+- Automatically discovers your local `@tauri-apps/cli` (`node_modules/.bin/tauri.exe` on Bun, `tauri.cmd` on npm/pnpm/yarn), global `tauri`, or `cargo tauri`.
+- Runs with **`TCI_DRY_RUN=1`**, isolating Windows Registry writes under `HKCU\Software\tci-sandbox\...` and running certificate store checks in safe no-op mode.
+- Make sure `cd installer && bun install` (or `npm install`) has already been run before launching `--tauri`.
+
+## 5. Build, Verify, Sign & Clean Up
+
+Compile your Tauri application, stage payloads, obfuscate UI assets, and emit `dist/<AppName>-Setup-<version>-<arch>.exe`:
+
+```bash
+bunx tci build
+# Verify SFX V3 Ed25519 signature, runtime SHA-256, and Authenticode trailer:
+bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
+```
+
+If `bundle.createUpdaterArtifacts: true` is enabled in `src-tauri/tauri.conf.json`, set `TAURI_SIGNING_PRIVATE_KEY` (Tauri minisign key) so `tci build` generates a valid `.sig` signature in `dist/latest.json` alongside `sha256`.
 
 Generate WinGet manifests if publishing to `winget-pkgs`:
 
 ```bash
-npx @tauri-custom-installer/cli winget
+bunx tci winget -o ./winget --url https://github.com/your-org/your-app/releases/download/v1.2.0/Acme-Studio-Setup-1.2.0-x64.exe
 ```
 
-Clean intermediate build/staging folders or upgrade workspace versions later:
+Clean intermediate build/staging folders or upgrade workspace metadata/SDK later:
 
 ```bash
-npx @tauri-custom-installer/cli clean
-npx @tauri-custom-installer/cli upgrade
+bunx tci clean
+bunx tci upgrade
 ```
