@@ -1,6 +1,6 @@
 [package]
 name = "tci-runtime"
-version = "0.3.1"
+version = "0.3.2"
 description = "Prebuilt self-extracting runtime stub for Tauri Custom Installer"
 edition = "2021"
 license = "MIT"

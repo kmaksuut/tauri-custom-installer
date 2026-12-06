@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -297,5 +298,35 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     } finally {
       if (prevKey !== undefined) process.env.TAURI_SIGNING_PRIVATE_KEY = prevKey;
     }
+  });
+
+  it('executes CLI bin/tci.js for --help, --version, and init --template svelte --yes', () => {
+    const cliRoot = path.resolve(__dirname, '..');
+    const cliBin = path.join(cliRoot, 'bin', 'tci.js');
+    const pkgVersion = JSON.parse(
+      fs.readFileSync(path.join(cliRoot, 'package.json'), 'utf8')
+    ).version as string;
+
+    const helpOut = execFileSync('node', [cliBin, '--help'], { encoding: 'utf8' });
+    expect(helpOut).toContain('init');
+    expect(helpOut).toContain('build');
+    expect(helpOut).toContain('dev');
+    expect(helpOut).toContain('cert');
+
+    const verOut = execFileSync('node', [cliBin, '--version'], { encoding: 'utf8' }).trim();
+    expect(verOut).toBe(pkgVersion);
+
+    const appDir = makeTempDir('tci-cli-e2e-svelte-');
+    fs.writeFileSync(
+      path.join(appDir, 'package.json'),
+      JSON.stringify({ name: 'demo-svelte-app', version: '1.0.0' }, null, 2)
+    );
+    const initOut = execFileSync('node', [cliBin, 'init', '--template', 'svelte', '--yes'], {
+      cwd: appDir,
+      encoding: 'utf8',
+    });
+    expect(initOut).toContain('Custom installer initialized successfully');
+    expect(fs.existsSync(path.join(appDir, 'tci.config.json'))).toBe(true);
+    expect(fs.existsSync(path.join(appDir, 'installer', 'src', 'App.svelte'))).toBe(true);
   });
 });

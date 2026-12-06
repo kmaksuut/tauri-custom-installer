@@ -5,6 +5,12 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-06
+
+### Fixed
+- **CLI Entrypoint Silent-Exit Fix (`bin/tci.js`)**: Invoked `createProgram().parse(process.argv)` explicitly in `packages/cli/bin/tci.js` instead of relying on `require.main === module` inside `dist/index.js`, fixing `npx @tauri-custom-installer/cli ...` and `tci ...` exiting with code 0 and no output.
+- **CLI Manifest `bin` Normalization & End-to-End Tests**: Normalized `packages/cli/package.json` `bin` entries to `bin/tci.js` to avoid publish normalization warnings and added end-to-end tests executing `bin/tci.js --help`, `--version`, and `init --template svelte --yes`.
+
 ## [0.3.1] - 2026-12-06
 
 ### Security

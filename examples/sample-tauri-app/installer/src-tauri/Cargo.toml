@@ -1,6 +1,6 @@
 [package]
 name = "sample-tauri-app-installer"
-version = "0.3.1"
+version = "0.3.2"
 description = "Custom installer launcher built with Tauri v2 and React"
 edition = "2021"
 

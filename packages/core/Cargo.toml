@@ -1,6 +1,6 @@
 [package]
 name = "tauri-custom-installer-core"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Core native engine for Tauri v2 custom installers"
 authors = ["Tauri Custom Installer Contributors"]

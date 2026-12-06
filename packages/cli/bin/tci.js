@@ -1,2 +1,3 @@
 #!/usr/bin/env node
-require('../dist/index.js');
+const { createProgram } = require('../dist/index.js');
+createProgram().parse(process.argv);
