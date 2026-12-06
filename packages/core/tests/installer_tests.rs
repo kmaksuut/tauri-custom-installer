@@ -178,6 +178,7 @@ fn test_tar_zst_extraction_and_manifest_cleanup_preserves_user_files() {
         auto_launch_on_startup: false,
         installed_certificates: vec![],
         registry_snapshot: None,
+        window_frame: false,
     };
 
     remove_installed_files_from_dir(&temp_dir, Some(&manifest), "bin/my-app.exe");
@@ -233,6 +234,7 @@ fn test_upgrade_stale_file_cleanup() {
         auto_launch_on_startup: false,
         installed_certificates: vec![],
         registry_snapshot: None,
+        window_frame: false,
     };
 
     let new_files = vec![InstalledFileEntry {

@@ -483,6 +483,11 @@ export async function runBuild(options: BuildOptions): Promise<void> {
       )
     );
   }
+  // Expose the app logo to the installer/uninstaller UI as `/app-icon.png`
+  const logoPng = resolveSetupLogoPng(cwd, installerDir);
+  if (logoPng && fs.existsSync(uiDistDir)) {
+    fs.copyFileSync(logoPng, path.join(uiDistDir, 'app-icon.png'));
+  }
   const uiZipPath = path.join(payloadDir, 'ui.zip');
   let uiZipBytes = 0;
   if (fs.existsSync(uiDistDir)) {
@@ -546,10 +551,12 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     components: [],
     addToPath: appConfig.addToPath,
     certificates: stagedCertificates,
+    windowFrame: appConfig.windowFrame,
   };
 
   const sfxResult = buildSfxExecutable({
     runtimeExePath,
+    iconPath: resolveSetupIconPath(cwd, installerDir),
     uiZipPath: uiZipBytes > 0 ? uiZipPath : null,
     payloadPath: payloadArchivePath,
     manifest: embeddedManifest,
@@ -689,6 +696,30 @@ async function buildMainTauriApp(
     'tauri/custom-protocol',
   ];
   await runProcess('cargo', cargoArgs, { cwd: mainTauriDir });
+}
+
+function resolveSetupIconPath(cwd: string, installerDir: string): string | null {
+  for (const dir of [
+    path.join(cwd, 'src-tauri', 'icons'),
+    path.join(installerDir, 'src-tauri', 'icons'),
+  ]) {
+    const ico = path.join(dir, 'icon.ico');
+    if (fs.existsSync(ico) && fs.statSync(ico).size > 200) return ico;
+  }
+  return null;
+}
+
+function resolveSetupLogoPng(cwd: string, installerDir: string): string | null {
+  for (const dir of [
+    path.join(cwd, 'src-tauri', 'icons'),
+    path.join(installerDir, 'src-tauri', 'icons'),
+  ]) {
+    for (const name of ['128x128@2x.png', '128x128.png', 'icon.png']) {
+      const f = path.join(dir, name);
+      if (fs.existsSync(f) && fs.statSync(f).size > 200) return f;
+    }
+  }
+  return null;
 }
 
 async function resolveOrBuildRuntimeExecutable(

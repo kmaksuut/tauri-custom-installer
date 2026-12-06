@@ -1,6 +1,6 @@
 {
   "name": "@tauri-custom-installer/cli",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "CLI toolkit for Tauri Custom Installer — build custom Tauri v2 installers with Tauri v2 itself",
   "publishConfig": {
     "access": "public"
@@ -35,7 +35,8 @@
   "dependencies": {
     "archiver": "^7.0.1",
     "commander": "^13.1.0",
-    "picocolors": "^1.1.1"
+    "picocolors": "^1.1.1",
+    "resedit": "^2"
   },
   "devDependencies": {
     "@types/archiver": "^6.0.3",

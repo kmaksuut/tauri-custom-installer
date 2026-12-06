@@ -365,6 +365,11 @@ async function runBuild(options) {
         const obf = (0, obfuscator_1.obfuscateUiBundleDirectory)(uiDistDir);
         console.log(picocolors_1.default.green(`✔ Release UI obfuscated (${obf.filesProcessed} files, ${obf.stringsEncoded} strings encoded, ${obf.sourcemapsRemoved} source maps stripped)`));
     }
+    // Expose the app logo to the installer/uninstaller UI as `/app-icon.png`
+    const logoPng = resolveSetupLogoPng(cwd, installerDir);
+    if (logoPng && node_fs_1.default.existsSync(uiDistDir)) {
+        node_fs_1.default.copyFileSync(logoPng, node_path_1.default.join(uiDistDir, 'app-icon.png'));
+    }
     const uiZipPath = node_path_1.default.join(payloadDir, 'ui.zip');
     let uiZipBytes = 0;
     if (node_fs_1.default.existsSync(uiDistDir)) {
@@ -408,9 +413,11 @@ async function runBuild(options) {
         components: [],
         addToPath: appConfig.addToPath,
         certificates: stagedCertificates,
+        windowFrame: appConfig.windowFrame,
     };
     const sfxResult = (0, sfx_1.buildSfxExecutable)({
         runtimeExePath,
+        iconPath: resolveSetupIconPath(cwd, installerDir),
         uiZipPath: uiZipBytes > 0 ? uiZipPath : null,
         payloadPath: payloadArchivePath,
         manifest: embeddedManifest,
@@ -512,6 +519,30 @@ async function buildMainTauriApp(cwd, mainTauriDir, _pm, isRelease) {
         'tauri/custom-protocol',
     ];
     await (0, exec_1.runProcess)('cargo', cargoArgs, { cwd: mainTauriDir });
+}
+function resolveSetupIconPath(cwd, installerDir) {
+    for (const dir of [
+        node_path_1.default.join(cwd, 'src-tauri', 'icons'),
+        node_path_1.default.join(installerDir, 'src-tauri', 'icons'),
+    ]) {
+        const ico = node_path_1.default.join(dir, 'icon.ico');
+        if (node_fs_1.default.existsSync(ico) && node_fs_1.default.statSync(ico).size > 200)
+            return ico;
+    }
+    return null;
+}
+function resolveSetupLogoPng(cwd, installerDir) {
+    for (const dir of [
+        node_path_1.default.join(cwd, 'src-tauri', 'icons'),
+        node_path_1.default.join(installerDir, 'src-tauri', 'icons'),
+    ]) {
+        for (const name of ['128x128@2x.png', '128x128.png', 'icon.png']) {
+            const f = node_path_1.default.join(dir, name);
+            if (node_fs_1.default.existsSync(f) && node_fs_1.default.statSync(f).size > 200)
+                return f;
+        }
+    }
+    return null;
 }
 async function resolveOrBuildRuntimeExecutable(_cwd, installerDir, appConfig, isRelease, pinnedPubkeyHex, allowUnpinned) {
     const profileDirName = isRelease ? 'release' : 'debug';

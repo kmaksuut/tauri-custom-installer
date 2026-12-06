@@ -1,6 +1,7 @@
 import { AlertCircle, CheckCircle, Trash2, X } from 'lucide-react';
 import type { FC } from 'react';
 import { useUninstall } from '@tauri-custom-installer/client/react';
+import { AppLogo } from './AppLogo';
 
 interface UninstallViewProps {
   appName: string;
@@ -36,8 +37,8 @@ export const UninstallView: FC<UninstallViewProps> = ({
       {step === 'confirm' && (
         <>
           <div className="flex flex-col items-center text-center my-auto">
-            <div className="w-16 h-16 rounded-full bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400 mb-4">
-              <Trash2 size={32} />
+            <div className="w-16 h-16 rounded-2xl bg-rose-500/10 border border-rose-500/20 flex items-center justify-center text-rose-400 mb-4 overflow-hidden">
+              <AppLogo className="w-12 h-12 object-contain" fallback={<Trash2 size={32} />} />
             </div>
 
             <h2 className="text-xl font-bold text-white">Uninstall {appName}?</h2>

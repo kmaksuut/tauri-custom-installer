@@ -13,6 +13,8 @@ export interface Ed25519Keypair {
 }
 export interface SfxBuildInput {
     runtimeExePath: string;
+    /** Optional .ico file embedded as the executable (and uninstaller) icon. */
+    iconPath?: string | null;
     uiZipPath?: string | null;
     payloadPath: string;
     manifest: Record<string, unknown>;
@@ -83,6 +85,12 @@ export declare function buildV3SigningMessage(params: {
     manifestSize: bigint;
     manifestSha256: Buffer;
 }): Buffer;
+/**
+ * Replaces the main icon group of a PE executable with the icons from an .ico file.
+ * The icon group ID/language already present in the stub (tauri-build uses 32512) is
+ * preserved so the runtime can load it for the window/taskbar icon.
+ */
+export declare function applyExecutableIcon(exe: Buffer, icoPath: string): Buffer;
 export declare function buildSfxExecutable(input: SfxBuildInput): SfxBuildOutput;
 /**
  * Inspects a built setup executable for V1/V2/V3 TCI SFX footer, canonical bounds,

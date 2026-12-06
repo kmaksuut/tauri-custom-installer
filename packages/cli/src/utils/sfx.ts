@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import * as ResEdit from 'resedit';
 
 export const TCI_FOOTER_MAGIC = Buffer.from([
   0x54, 0x43, 0x49, 0x5f, 0x53, 0x46, 0x58, 0x5f, // "TCI_SFX_"
@@ -35,6 +36,8 @@ export interface Ed25519Keypair {
 
 export interface SfxBuildInput {
   runtimeExePath: string;
+  /** Optional .ico file embedded as the executable (and uninstaller) icon. */
+  iconPath?: string | null;
   uiZipPath?: string | null;
   payloadPath: string;
   manifest: Record<string, unknown>;
@@ -235,8 +238,30 @@ function validateCanonicalLayout(
   return true;
 }
 
+/**
+ * Replaces the main icon group of a PE executable with the icons from an .ico file.
+ * The icon group ID/language already present in the stub (tauri-build uses 32512) is
+ * preserved so the runtime can load it for the window/taskbar icon.
+ */
+export function applyExecutableIcon(exe: Buffer, icoPath: string): Buffer {
+  const ntExe = ResEdit.NtExecutable.from(exe, { ignoreCert: true });
+  const res = ResEdit.NtExecutableResource.from(ntExe);
+  const iconFile = ResEdit.Data.IconFile.from(fs.readFileSync(icoPath));
+  const groups = ResEdit.Resource.IconGroupEntry.fromEntries(res.entries);
+  const groupId = groups.length > 0 ? groups[0].id : 32512;
+  const lang = groups.length > 0 ? groups[0].lang : 1033;
+  ResEdit.Resource.IconGroupEntry.replaceIconsForResource(
+    res.entries,
+    groupId,
+    lang,
+    iconFile.icons.map((i) => i.data)
+  );
+  res.outputResource(ntExe);
+  return Buffer.from(ntExe.generate());
+}
+
 export function buildSfxExecutable(input: SfxBuildInput): SfxBuildOutput {
-  let runtimeBuf = fs.readFileSync(input.runtimeExePath);
+  let runtimeBuf: Buffer = fs.readFileSync(input.runtimeExePath);
 
   // Strip any existing appended TciFooter (V1, V2, or V3) back to bare stub
   if (runtimeBuf.length >= TCI_FOOTER_SIZE_V3) {
@@ -257,6 +282,14 @@ export function buildSfxExecutable(input: SfxBuildInput): SfxBuildOutput {
       if (origRuntimeSize > 0 && origRuntimeSize <= runtimeBuf.length - TCI_FOOTER_SIZE) {
         runtimeBuf = runtimeBuf.subarray(0, origRuntimeSize);
       }
+    }
+  }
+
+  if (input.iconPath && fs.existsSync(input.iconPath)) {
+    try {
+      runtimeBuf = applyExecutableIcon(runtimeBuf, input.iconPath);
+    } catch (err) {
+      console.warn(`  ⚠ Could not embed icon into setup executable: ${(err as Error).message}`);
     }
   }
 

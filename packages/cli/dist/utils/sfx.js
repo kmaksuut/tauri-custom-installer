@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -9,11 +42,13 @@ exports.extractRawEd25519PublicKey = extractRawEd25519PublicKey;
 exports.transformArmorBytes = transformArmorBytes;
 exports.transformArmorV3Bytes = transformArmorV3Bytes;
 exports.buildV3SigningMessage = buildV3SigningMessage;
+exports.applyExecutableIcon = applyExecutableIcon;
 exports.buildSfxExecutable = buildSfxExecutable;
 exports.inspectSfxExecutable = inspectSfxExecutable;
 const node_crypto_1 = __importDefault(require("node:crypto"));
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
+const ResEdit = __importStar(require("resedit"));
 exports.TCI_FOOTER_MAGIC = Buffer.from([
     0x54, 0x43, 0x49, 0x5f, 0x53, 0x46, 0x58, 0x5f, // "TCI_SFX_"
     0x56, 0x31, 0x00, 0x01, 0xfe, 0x20, 0x26, 0x00, // "V1\0\x01\xfe\x20\x26\0"
@@ -143,6 +178,22 @@ function validateCanonicalLayout(runtimeSize, uiOffset, uiSize, payloadOffset, p
         return false;
     return true;
 }
+/**
+ * Replaces the main icon group of a PE executable with the icons from an .ico file.
+ * The icon group ID/language already present in the stub (tauri-build uses 32512) is
+ * preserved so the runtime can load it for the window/taskbar icon.
+ */
+function applyExecutableIcon(exe, icoPath) {
+    const ntExe = ResEdit.NtExecutable.from(exe, { ignoreCert: true });
+    const res = ResEdit.NtExecutableResource.from(ntExe);
+    const iconFile = ResEdit.Data.IconFile.from(node_fs_1.default.readFileSync(icoPath));
+    const groups = ResEdit.Resource.IconGroupEntry.fromEntries(res.entries);
+    const groupId = groups.length > 0 ? groups[0].id : 32512;
+    const lang = groups.length > 0 ? groups[0].lang : 1033;
+    ResEdit.Resource.IconGroupEntry.replaceIconsForResource(res.entries, groupId, lang, iconFile.icons.map((i) => i.data));
+    res.outputResource(ntExe);
+    return Buffer.from(ntExe.generate());
+}
 function buildSfxExecutable(input) {
     let runtimeBuf = node_fs_1.default.readFileSync(input.runtimeExePath);
     // Strip any existing appended TciFooter (V1, V2, or V3) back to bare stub
@@ -164,6 +215,14 @@ function buildSfxExecutable(input) {
             if (origRuntimeSize > 0 && origRuntimeSize <= runtimeBuf.length - exports.TCI_FOOTER_SIZE) {
                 runtimeBuf = runtimeBuf.subarray(0, origRuntimeSize);
             }
+        }
+    }
+    if (input.iconPath && node_fs_1.default.existsSync(input.iconPath)) {
+        try {
+            runtimeBuf = applyExecutableIcon(runtimeBuf, input.iconPath);
+        }
+        catch (err) {
+            console.warn(`  ⚠ Could not embed icon into setup executable: ${err.message}`);
         }
     }
     const plaintextUiBuf = input.uiZipPath && node_fs_1.default.existsSync(input.uiZipPath)

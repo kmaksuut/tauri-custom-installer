@@ -272,5 +272,6 @@ function detectAppConfig(cwd = process.cwd()) {
         ed25519PrivateKeyEnv,
         ed25519PublicKeyHex,
         createUpdaterArtifacts,
+        windowFrame: userConfig.ui?.window?.frame ?? false,
     };
 }

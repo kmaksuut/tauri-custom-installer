@@ -10,6 +10,7 @@ pub mod safe_fs;
 pub mod shortcuts;
 pub mod transaction;
 pub mod uninstaller;
+pub mod window;
 
 use std::fs::OpenOptions;
 use std::io::{Cursor, Read, Write};
@@ -469,7 +470,12 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         builder
     };
 
+    let window_frame = manifest.window_frame;
     builder
+        .setup(move |app| {
+            window::apply_window_style(app.handle(), window_frame);
+            Ok(())
+        })
         .on_window_event(|_window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 if commands::is_install_in_progress() {

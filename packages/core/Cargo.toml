@@ -1,6 +1,6 @@
 [package]
 name = "tauri-custom-installer-core"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Core native engine for Tauri v2 custom installers"
 authors = ["Tauri Custom Installer Contributors"]
@@ -39,4 +39,5 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Globalization",
+    "Win32_Graphics_Dwm",
 ] }

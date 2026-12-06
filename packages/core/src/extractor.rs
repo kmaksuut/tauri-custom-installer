@@ -145,6 +145,7 @@ pub fn get_authoritative_manifest() -> Option<AppManifest> {
                                 default_install_dir: Some(im.install_dir),
                                 create_desktop_shortcut: im.create_desktop_shortcut,
                                 create_start_menu_shortcut: im.create_start_menu_shortcut,
+                                window_frame: im.window_frame,
                                 ..Default::default()
                             });
                         }

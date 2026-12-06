@@ -835,6 +835,7 @@ where
         auto_launch_on_startup: options.auto_launch_on_startup,
         installed_certificates: installed_certs,
         registry_snapshot: Some(reg_snapshot),
+        window_frame: authoritative.as_ref().map(|m| m.window_frame).unwrap_or(false),
     };
 
     if let Err(e) = write_install_manifest(&install_manifest) {

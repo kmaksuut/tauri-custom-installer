@@ -46,6 +46,8 @@ export interface TciUserConfig {
       height?: number;
       transparent?: boolean;
       resizable?: boolean;
+      /** Keep the OS window border/outline around the frameless installer window (default: false). */
+      frame?: boolean;
     };
   };
   install?: {
@@ -116,6 +118,7 @@ export interface AppConfig {
   ed25519PrivateKeyEnv?: string;
   ed25519PublicKeyHex?: string;
   createUpdaterArtifacts: boolean;
+  windowFrame: boolean;
 }
 
 export type PackageManager = 'bun' | 'npm' | 'pnpm' | 'yarn';
@@ -372,5 +375,6 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
     ed25519PrivateKeyEnv,
     ed25519PublicKeyHex,
     createUpdaterArtifacts,
+    windowFrame: userConfig.ui?.window?.frame ?? false,
   };
 }

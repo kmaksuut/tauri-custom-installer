@@ -1,6 +1,6 @@
 {
   "name": "tauri-custom-installer-template-futuristic-3d",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "type": "module",
   "scripts": {

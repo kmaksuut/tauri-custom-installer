@@ -199,6 +199,9 @@ pub struct AppManifest {
     pub minimum_webview2_version: Option<String>,
     #[serde(default)]
     pub certificates: Vec<CertificateConfig>,
+    /// When true the OS window frame/border (DWM 1px outline) is kept visible.
+    #[serde(default, alias = "window_frame")]
+    pub window_frame: bool,
 }
 
 impl Default for AppManifest {
@@ -233,6 +236,7 @@ impl Default for AppManifest {
             add_to_path: false,
             minimum_webview2_version: None,
             certificates: Vec::new(),
+            window_frame: false,
         }
     }
 }
@@ -307,6 +311,8 @@ pub struct InstallManifest {
     pub auto_launch_on_startup: bool,
     pub installed_certificates: Vec<InstalledCertificateEntry>,
     pub registry_snapshot: Option<RegistrySnapshot>,
+    #[serde(default)]
+    pub window_frame: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

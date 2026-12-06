@@ -1,6 +1,6 @@
 {
   "name": "tauri-custom-installer",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Tauri Custom Installer with Tauri v2 — Build modern, web-based (React, Svelte, Vue, Solid, Vanilla) custom installers for Tauri v2 using Tauri v2 itself",
   "publishConfig": {
     "access": "public"
@@ -94,7 +94,8 @@
   "dependencies": {
     "archiver": "^7.0.1",
     "commander": "^13.1.0",
-    "picocolors": "^1.1.1"
+    "picocolors": "^1.1.1",
+    "resedit": "^2.0.3"
   },
   "devDependencies": {
     "typescript": "^5.7.3"
