@@ -8,10 +8,11 @@ Only the latest patch release (`>= 0.3.1` / `master`) receives active security p
 
 | Version | Status | Known Advisories & Remediation |
 | --- | --- | --- |
-| **`>= 0.3.2` (latest)** | ✅ **Supported** | Includes all `TCI-01`–`TCI-07` security fixes, RustSec/Bun dependency upgrades, CLI entrypoint fix (`bin/tci.js`), and npm Trusted Publishing (OIDC SLSA provenance). |
-| **`0.3.1`** | ⚠️ **Upgrade recommended** | Contains all `TCI-01`–`TCI-07` security fixes; upgrade to `>= 0.3.2` for the `npx`/`tci` CLI entrypoint fix. |
-| **`0.3.0`** | ❌ **Unsupported — Upgrade to `>= 0.3.2`** | Affected by `TCI-01` (elevated cleanup worker `%TEMP%` race), `TCI-02` (`rundll32.exe` binary planting), `TCI-03` (unpinned CLI runtime by default), `TCI-04` (extractor/hook TOCTOU), `TCI-05` (PID-reuse termination race), `TCI-06` (updater `latest.json` SHA-256 in `signature`), plus `zip 2.6.1` and `cross-spawn 7.0.6`. |
-| **`< 0.3.0` (`0.2.0`, `0.2.1`)** | ❌ **Unsupported — Upgrade to `>= 0.3.2`** | Affected by all `0.3.0` advisories plus missing SFX V3 Ed25519 signing, missing ownership-verified uninstall/transactional rollback, and `script-src 'unsafe-inline'` CSP. |
+| **`>= 0.3.3` (latest)** | ✅ **Supported** | Includes all `TCI-01`–`TCI-07` security fixes, 5/5 CodeQL hardening fixes (ReDoS, clear-text log, SHA-1 removal, iterative HTML comment stripping), Bun/npm Tauri CLI auto-resolution (`dev --tauri`, `check`, `build`), and npm Trusted Publishing (OIDC SLSA provenance). |
+| **`0.3.2`** | ✅ **Supported (upgrade recommended)** | Contains all `TCI-01`–`TCI-07` security fixes and `bin/tci.js` entrypoint fix; upgrade to `>= 0.3.3` for CodeQL hardening and `dev --tauri` / `cert verify` / `winget` CLI fixes. |
+| **`0.3.1`** | ⚠️ **Upgrade recommended** | Contains all `TCI-01`–`TCI-07` security fixes; upgrade to `>= 0.3.3` for CLI entrypoint, `dev --tauri`, and CodeQL fixes. |
+| **`0.3.0`** | ❌ **Unsupported — Upgrade to `>= 0.3.3`** | Affected by `TCI-01` (elevated cleanup worker `%TEMP%` race), `TCI-02` (`rundll32.exe` binary planting), `TCI-03` (unpinned CLI runtime by default), `TCI-04` (extractor/hook TOCTOU), `TCI-05` (PID-reuse termination race), `TCI-06` (updater `latest.json` SHA-256 in `signature`), plus `zip 2.6.1` and `cross-spawn 7.0.6`. |
+| **`< 0.3.0` (`0.2.0`, `0.2.1`)** | ❌ **Unsupported — Upgrade to `>= 0.3.3`** | Affected by all `0.3.0` advisories plus missing SFX V3 Ed25519 signing, missing ownership-verified uninstall/transactional rollback, and `script-src 'unsafe-inline'` CSP. |
 
 ## Architectural Security Controls
 

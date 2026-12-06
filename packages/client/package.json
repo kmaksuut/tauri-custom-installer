@@ -1,6 +1,6 @@
 {
   "name": "@tauri-custom-installer/client",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Framework-agnostic Client SDK and adapters (React, Svelte, Vue, Solid, Vanilla) for Tauri v2 custom installers",
   "type": "module",
   "main": "./dist/index.js",

@@ -2,7 +2,7 @@
 
 > Build modern, web-powered Windows Self-Extracting (SFX V3) installers for Tauri v2 applications using React, Svelte 5, Vue 3, Three.js, or Vanilla TypeScript—without NSIS, Inno Setup, or WebView bootstrapper bloat.
 
-Tauri Custom Installer (`v0.3.2+`, MIT License) separates untrusted WebView UI presentation from a security-hardened native Rust core (`packages/core`), delivering single-file `-Setup.exe` binaries with Ed25519-signed manifests & compile-time runtime key pinning (SFX V3), O(1) streaming `.tar.zst`/`.zip` extraction, handle-verified filesystem & process safety, full transactional rollback, native Win32 COM/Shell/CryptoAPI OS integration, and safe uninstallation.
+Tauri Custom Installer (`v0.3.3+`, MIT License) separates untrusted WebView UI presentation from a security-hardened native Rust core (`packages/core`), delivering single-file `-Setup.exe` binaries with Ed25519-signed manifests & compile-time runtime key pinning (SFX V3), O(1) streaming `.tar.zst`/`.zip` extraction, handle-verified filesystem & process safety, full transactional rollback, native Win32 COM/Shell/CryptoAPI OS integration, and safe uninstallation.
 
 ## Quick Start (Bun & npm)
 
@@ -43,7 +43,7 @@ bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 - [README](./README.md): Mental model, Bun/npm setup, `tci dev --tauri`, certificates, code signing, and `tci.config.json` schema
 - [Architecture Deep-Dive](./docs/ARCHITECTURE.md): SFX V3 binary layout, Ed25519 signatures, `safe_fs`, and security trust boundaries
 - [Integration Guide](./docs/INTEGRATION_GUIDE.md): Step-by-step Tauri v2 setup, sandbox testing, updater `.sig`, and certificate enrollment
-- [Security Policy](./SECURITY.md): Supported versions (`>= 0.3.2`), `TCI-01`–`TCI-07` advisories, architectural defenses, and audit commands
+- [Security Policy](./SECURITY.md): Supported versions (`>= 0.3.3`), `TCI-01`–`TCI-07` advisories, architectural defenses, and audit commands
 - [CI/CD Guide](./docs/CI_CD.md): GitHub Actions release, SFX V3 + Authenticode signing, and npm OIDC Trusted Publishing
 - [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md): Add/Remove Programs, `App Paths`, file associations, URL schemes, snapshots, and AUMID shortcuts
 - [Changelog](./CHANGELOG.md): Full release history

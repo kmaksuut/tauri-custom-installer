@@ -1,4 +1,4 @@
-# Tauri Custom Installer (tci) — Full Technical Reference (v0.3.2+)
+# Tauri Custom Installer (tci) — Full Technical Reference (v0.3.3+)
 
 > Build fast, customizable, web-powered Windows Self-Extracting (SFX V3) installers for Tauri v2 applications using React, Svelte 5, Vue 3, Three.js, or Vanilla TypeScript. MIT License.
 

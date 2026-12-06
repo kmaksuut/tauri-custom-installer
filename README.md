@@ -434,7 +434,7 @@ npm run orchestrate:verify
 
 ## 🔒 Security & Supply-Chain Transparency
 
-- **Supported Releases**: Always use the latest patch release (`>= 0.3.2`). Earlier versions (`<= 0.3.0`) have known security advisories (`TCI-01`–`TCI-07`) — see [`SECURITY.md`](./SECURITY.md) for the full advisory table, architectural defenses, and private vulnerability reporting instructions.
+- **Supported Releases**: Always use the latest patch release (`>= 0.3.3`). Earlier versions (`<= 0.3.0`) have known security advisories (`TCI-01`–`TCI-07`) — see [`SECURITY.md`](./SECURITY.md) for the full advisory table, architectural defenses, and private vulnerability reporting instructions.
 - **Provenance**: Published npm packages (`@tauri-custom-installer/cli` and `@tauri-custom-installer/client`) are released via **npm Trusted Publishing (GitHub Actions OIDC)** with cryptographic SLSA provenance attestations.
 
 ---

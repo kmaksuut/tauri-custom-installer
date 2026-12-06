@@ -1,6 +1,6 @@
 [package]
 name = "tauri-custom-installer-template-react"
-version = "0.3.2"
+version = "0.3.3"
 description = "Custom installer launcher built with Tauri v2 and React"
 edition = "2021"
 

@@ -1,6 +1,6 @@
 {
   "name": "@tauri-custom-installer/cli",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "CLI toolkit for Tauri Custom Installer — build custom Tauri v2 installers with Tauri v2 itself",
   "publishConfig": {
     "access": "public"
