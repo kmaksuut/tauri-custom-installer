@@ -5,6 +5,20 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-06
+
+### Security
+- **ACL-Restricted Elevated Cleanup Worker & Executable Lock (`TCI-01`)**: Moved elevated `spawn_cleanup_worker` directories out of user-writable `%TEMP%` into `%ProgramData%\tci-cleanup` with atomic `CreateDirectoryW` + protected SDDL DACL (`SYSTEM` + `Administrators`), enforced `create_new(true)` (`FILE_FLAG_OPEN_REPARSE_POINT`) in `write_stripped_uninstaller`, stopped ignoring directory/copy errors, and held `VerifiedExecutableLock` (`FILE_SHARE_READ` without write/delete sharing) across `CreateProcessW`.
+- **Eliminated `rundll32.exe` Binary Planting (`TCI-02`)**: Replaced `Command::new("rundll32")` in `open_external_url` with native Win32 `ShellExecuteW("open", ...)` guarded by `validate_external_url` (`http://`/`https://` only, strict length and control/delimiter character rejection).
+- **Automatic Publisher Key Pinning & Strict V3 Policy (`TCI-03`)**: Added `packages/core/build.rs` compile-time validation of `TCI_TRUSTED_PUBKEY_HEX` and `TCI_REQUIRE_PINNED_V3=1`, enforced `enforce_footer_policy` across all SFX readers/writers, and updated `tci build` (`resolveAndValidateSigningKey`) to derive/verify the Ed25519 public key and automatically compile `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (failing closed unless `--allow-unpinned` is passed).
+- **Handle-Verified Filesystem & Hook TOCTOU Defenses (`TCI-04`)**: Added `safe_create_dir_all`, `safe_create_file`, `safe_open_read`, and `lock_verified_executable` in `safe_fs.rs`, and migrated TAR+Zstd/ZIP extraction (`extractor.rs`), `.tci/manifest.json` creation, `CopyFile` / `RunBundledExe` hooks, and `launch_installed_app` away from check-then-use path operations.
+- **Handle-Retained Process Termination (`TCI-05`)**: Updated `close_running_app_processes_strict` in `process.rs` to retain opened process handles and re-verify image path + `GetProcessTimes` creation timestamps immediately prior to `TerminateProcess`, preventing Windows PID-reuse termination races.
+- **Supply-Chain Dependency Upgrades**: Upgraded `zip` to `9.9.0` (eliminating 6 ZIP extraction/cloaking advisories), `ed25519-dalek` to `3.0.0` (`curve25519-dalek 5.1.0`), `cookie` to `0.18.3`, `url` to `2.5.9`, added `.cargo/audit.toml` for Linux-only GTK transitive advisory `RUSTSEC-2024-0429`, and added `"overrides": { "cross-spawn": "^7.1.2" }` in root `package.json`.
+
+### Changed
+- **Tauri v2 Updater Signature Compatibility (`TCI-06`)**: `latest.json` generation now reads/generates real `.sig` minisign signatures (`TAURI_SIGNING_PRIVATE_KEY`) via `resolveTauriUpdaterSignature` and records `sha256` separately instead of placing raw SHA-256 hex in the `signature` field.
+- **Documentation & CI/Release Hardening (`TCI-07`)**: Updated `README.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, and `docs/INTEGRATION_GUIDE.md` to match 360-byte SFX V3 architecture and clarify SHA-256 CTR armoring as obfuscation rather than confidentiality encryption; fixed `ci.yml` (`cargo audit`, `bun audit`, subpackage `npm pack`) and `release.yml` (subpackage `.tgz` packing + OIDC/token publishing).
+
 ## [0.3.0] - 2026-12-02
 
 ### Security

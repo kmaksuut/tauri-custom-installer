@@ -1,9 +1,10 @@
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use crate::models::AppManifest;
+use crate::safe_fs::is_reparse_point;
 
 /// 16-byte magic footer signature for single-file TCI SFX executables (V1 plaintext sections)
 pub const TCI_FOOTER_MAGIC: [u8; 16] = *b"TCI_SFX_V1\0\x01\xfe\x20\x26\0";
@@ -358,6 +359,26 @@ pub fn compute_runtime_sha256(exe_path: &Path, runtime_size: u64) -> Result<[u8;
     Ok(hasher.finalize().into())
 }
 
+/// Returns whether this runtime requires a compile-time pinned Ed25519 publisher key
+/// and rejects unsigned V1/V2 packages (`TCI_TRUSTED_PUBKEY_HEX` or `TCI_REQUIRE_PINNED_V3=1`).
+pub fn require_pinned_v3() -> bool {
+    pinned_ed25519_pubkey().is_some()
+        || option_env!("TCI_REQUIRE_PINNED_V3")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+}
+
+/// Enforces SFX footer policy: when `require_pinned` is true, only V3 signed footers are accepted.
+pub fn enforce_footer_policy(footer: &TciFooter, require_pinned: bool) -> Result<(), String> {
+    if require_pinned && footer.format_version != 3 {
+        return Err(
+            "SECURITY: Unsigned SFX V1/V2 package rejected because runtime requires pinned SFX V3."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Cryptographically verifies an SFX V3 footer:
 /// - Enforces optional/compile-time pinned Ed25519 public key
 /// - Verifies runtime stub SHA-256
@@ -375,6 +396,12 @@ pub fn verify_v3_footer(
     }
 
     let pinned = expected_pubkey.copied().or_else(pinned_ed25519_pubkey);
+    if expected_pubkey.is_none() && require_pinned_v3() && pinned.is_none() {
+        return Err(
+            "SECURITY: Runtime requires a pinned Ed25519 public key, but TCI_TRUSTED_PUBKEY_HEX is missing or invalid."
+                .to_string(),
+        );
+    }
     if let Some(pin) = pinned {
         if footer.ed25519_pubkey != pin {
             return Err(
@@ -504,13 +531,9 @@ pub fn read_appended_manifest_checked(exe_path: &Path) -> Result<Option<AppManif
         None => return Ok(None),
     };
 
+    enforce_footer_policy(&footer, require_pinned_v3())?;
     if footer.format_version == 3 {
         verify_v3_footer(exe_path, &footer, None)?;
-    } else if pinned_ed25519_pubkey().is_some() {
-        return Err(
-            "SECURITY: Unsigned SFX V1/V2 package rejected because runtime requires signed SFX V3."
-                .to_string(),
-        );
     }
 
     if footer.manifest_size == 0 || footer.manifest_size > MAX_MANIFEST_BYTES {
@@ -564,13 +587,9 @@ pub fn read_appended_ui_zip(exe_path: &Path) -> Result<Option<Vec<u8>>, String> 
         _ => return Ok(None),
     };
 
+    enforce_footer_policy(&footer, require_pinned_v3())?;
     if footer.format_version == 3 {
         verify_v3_footer(exe_path, &footer, None)?;
-    } else if pinned_ed25519_pubkey().is_some() {
-        return Err(
-            "SECURITY: Unsigned SFX V1/V2 UI bundle rejected because runtime requires signed SFX V3."
-                .to_string(),
-        );
     }
 
     if footer.ui_size > MAX_UI_ARCHIVE_BYTES {
@@ -712,22 +731,60 @@ pub fn verify_section_sha256(reader: &mut SectionReader, expected: &[u8; 32]) ->
 /// - For SFX V3: verifies signature, copies `[runtime][ui][manifest]` verbatim (armored under `manifest_sha256`),
 ///   and emits a valid Ed25519-signed stripped V3 footer using `uninstaller_signature`.
 /// - For SFX V2: re-armors UI & manifest sections cleanly under `payload_sha256 = [0u8; 32]`.
+fn create_exclusive_temp_file(tmp_path: &Path) -> Result<File, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(tmp_path)
+            .map_err(|e| format!("Failed creating temporary file {:?}: {}", tmp_path, e))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path)
+            .map_err(|e| format!("Failed creating temporary file {:?}: {}", tmp_path, e))
+    }
+}
+
 pub fn write_stripped_uninstaller(current_exe: &Path, uninstaller_dest: &Path) -> Result<(), String> {
+    if let Some(parent) = uninstaller_dest.parent() {
+        if is_reparse_point(parent) {
+            return Err(format!(
+                "SECURITY: Refusing to write uninstaller inside reparse point {:?}.",
+                parent
+            ));
+        }
+    }
+    if is_reparse_point(uninstaller_dest) {
+        return Err(format!(
+            "SECURITY: Refusing to overwrite reparse point uninstaller {:?}.",
+            uninstaller_dest
+        ));
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dest = uninstaller_dest.with_extension(format!("tmp.{}.{}", std::process::id(), nonce));
+
     if let Some(footer) = read_footer_from_path(current_exe) {
         if footer.runtime_size > 0 {
+            enforce_footer_policy(&footer, require_pinned_v3())?;
             if footer.format_version == 3 {
                 verify_v3_footer(current_exe, &footer, None)?;
-            } else if pinned_ed25519_pubkey().is_some() {
-                return Err(
-                    "SECURITY: Refusing to generate stripped uninstaller from unsigned V1/V2 package."
-                        .to_string(),
-                );
             }
 
             let mut src = File::open(current_exe).map_err(|e| e.to_string())?;
-            let tmp_dest = uninstaller_dest.with_extension(format!("tmp.{}", std::process::id()));
             let write_res = (|| -> Result<(), String> {
-                let mut out = File::create(&tmp_dest).map_err(|e| e.to_string())?;
+                let mut out = create_exclusive_temp_file(&tmp_dest)?;
 
                 // 1. Copy runtime stub
                 let mut runtime_reader = SectionReader::open(current_exe, 0, footer.runtime_size)
@@ -854,8 +911,31 @@ pub fn write_stripped_uninstaller(current_exe: &Path, uninstaller_dest: &Path) -
         }
     }
 
-    // Fallback when no footer is present
-    fs::copy(current_exe, uninstaller_dest)
-        .map(|_| ())
-        .map_err(|e| format!("Failed to write uninstaller executable: {}", e))
+    if require_pinned_v3() {
+        return Err(
+            "SECURITY: Refusing to copy unverified runtime without SFX V3 footer because runtime requires pinned SFX V3."
+                .to_string(),
+        );
+    }
+
+    // Fallback when no footer is present (dev/debug mode only)
+    let mut src = File::open(current_exe)
+        .map_err(|e| format!("Failed opening current executable: {}", e))?;
+    let mut out = create_exclusive_temp_file(&tmp_dest)?;
+    if let Err(e) = io::copy(&mut src, &mut out)
+        .and_then(|_| out.flush())
+        .and_then(|_| out.sync_all())
+    {
+        drop(out);
+        let _ = fs::remove_file(&tmp_dest);
+        return Err(format!("Failed to write uninstaller executable: {}", e));
+    }
+    drop(out);
+    if uninstaller_dest.exists() {
+        let _ = fs::remove_file(uninstaller_dest);
+    }
+    fs::rename(&tmp_dest, uninstaller_dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp_dest);
+        format!("Failed to write uninstaller executable: {}", e)
+    })
 }

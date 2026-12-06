@@ -45,6 +45,7 @@ export function createProgram(): Command {
     .option('--skip-app-build', 'Skip building the main Tauri app before bundling')
     .option('--arch <architecture>', 'Target architecture: x64, arm64, x86', 'x64')
     .option('--sign', 'Sign generated installer using config certificate/command')
+    .option('--allow-unpinned', 'Allow using unpinned prebuilt runtime even when SFX V3 signing key is configured')
     .option('--dry-run', 'Show build steps without creating output artifacts')
     .action(runBuild);
 

@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::ipc::Channel;
@@ -22,7 +21,8 @@ use crate::registry::{
     register_full_installation_with_snapshot, remove_stale_registrations_scoped,
 };
 use crate::safe_fs::{
-    atomic_write_file, has_reparse_ancestor, is_reparse_point, verify_path_contained_no_reparse,
+    atomic_write_file, is_reparse_point, lock_verified_executable, safe_create_dir_all,
+    safe_create_file, safe_open_read, verify_path_contained_no_reparse,
 };
 use crate::shortcuts::{
     create_shortcut_with_aumid, get_desktop_dir, get_start_menu_dir, pick_folder_dialog,
@@ -922,29 +922,19 @@ fn execute_single_hook(
                 .ok_or_else(|| format!("HOOK_ERROR: Invalid CopyFile target path '{}'.", to))?;
             let src = install_dir.join(clean_from);
             let dst = install_dir.join(clean_to);
-            if !src.exists() || !src.is_file() {
-                return Err(format!(
-                    "HOOK_ERROR: CopyFile source {:?} does not exist.",
-                    src
-                ));
-            }
-            verify_path_contained_no_reparse(install_dir, &src)?;
-            if has_reparse_ancestor(install_dir, &dst) {
-                return Err(format!(
-                    "SECURITY: CopyFile target {:?} traverses a reparse point.",
-                    dst
-                ));
-            }
             if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)
+                safe_create_dir_all(install_dir, p)
                     .map_err(|e| format!("HOOK_ERROR: Failed creating directory {:?}: {}", p, e))?;
             }
-            verify_path_contained_no_reparse(install_dir, &dst)?;
-            fs::copy(&src, &dst)
+            let mut src_file = safe_open_read(install_dir, &src)
+                .map_err(|e| format!("HOOK_ERROR: Failed opening CopyFile source {:?}: {}", src, e))?;
+            let mut dst_file = safe_create_file(install_dir, &dst)
+                .map_err(|e| format!("HOOK_ERROR: Failed creating CopyFile target {:?}: {}", dst, e))?;
+            std::io::copy(&mut src_file, &mut dst_file)
                 .map_err(|e| format!("HOOK_ERROR: Failed copying {:?} to {:?}: {}", src, dst, e))?;
-            if !dst.exists() {
-                return Err(format!("HOOK_ERROR: CopyFile output {:?} missing after copy.", dst));
-            }
+            dst_file
+                .sync_all()
+                .map_err(|e| format!("HOOK_ERROR: Failed flushing CopyFile target {:?}: {}", dst, e))?;
             report.created_files.push(dst);
             Ok(())
         }
@@ -961,14 +951,9 @@ fn execute_single_hook(
                 )
             })?;
             let exe = install_dir.join(clean_rel);
-            if !exe.exists() || !exe.is_file() {
-                return Err(format!(
-                    "HOOK_ERROR: Bundled executable {:?} does not exist.",
-                    exe
-                ));
-            }
-            verify_path_contained_no_reparse(install_dir, &exe)?;
-            let status = std::process::Command::new(&exe)
+            let exe_lock = lock_verified_executable(install_dir, &exe)
+                .map_err(|e| format!("HOOK_ERROR: Bundled executable {:?} verification failed: {}", exe, e))?;
+            let status = std::process::Command::new(exe_lock.path())
                 .args(args)
                 .current_dir(install_dir)
                 .status()
@@ -1120,13 +1105,9 @@ pub fn launch_installed_app(_executable_path: Option<String>) -> Result<(), Stri
         .ok_or_else(|| "ACCESS_DENIED: No verified installation directory found to launch.".to_string())?;
 
     let resolved_path = install_dir.join(&manifest.executable_name);
-    verify_path_contained_no_reparse(&install_dir, &resolved_path)?;
+    let exe_lock = lock_verified_executable(&install_dir, &resolved_path)?;
 
-    if !resolved_path.exists() || !resolved_path.is_file() {
-        return Err(format!("Executable does not exist at {:?}", resolved_path));
-    }
-
-    let mut cmd = std::process::Command::new(&resolved_path);
+    let mut cmd = std::process::Command::new(exe_lock.path());
     cmd.current_dir(&install_dir);
 
     let onboarding_file = install_dir.join(".tci").join("onboarding.json");
@@ -1145,21 +1126,49 @@ pub fn launch_installed_app(_executable_path: Option<String>) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
+/// Validates that an external URL is strictly `http://` or `https://` without control characters or whitespace.
+pub fn validate_external_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err("Only http:// and https:// URLs are allowed.".to_string());
     }
+    if trimmed.len() > 2048 {
+        return Err("External URL exceeds maximum allowed length (2048 bytes).".to_string());
+    }
+    if trimmed.bytes().any(|b| {
+        b < 0x20 || b == 0x7f || b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`')
+    }) {
+        return Err("External URL contains forbidden control or delimiter characters.".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = validate_external_url(&url)?;
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to open URL: {}", e))?;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let mut verb: Vec<u16> = "open".encode_utf16().collect();
+        verb.push(0);
+        let mut target: Vec<u16> = trimmed.encode_utf16().collect();
+        target.push(0);
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            return Err(format!("Failed to open external URL (ShellExecute code {}).", res as isize));
+        }
     }
     Ok(())
 }

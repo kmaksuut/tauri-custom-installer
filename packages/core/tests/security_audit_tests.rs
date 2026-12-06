@@ -6,21 +6,25 @@ use sha2::{Digest, Sha256};
 use tauri_custom_installer_core::certs::{
     install_certificate_file_with_policy, verify_cert_thumbprint,
 };
-use tauri_custom_installer_core::commands::run_declarative_hooks;
+use tauri_custom_installer_core::commands::{run_declarative_hooks, validate_external_url};
 use tauri_custom_installer_core::extractor::{
     extract_payload_staged, sanitize_archive_entry_path, write_install_manifest,
 };
 use tauri_custom_installer_core::footer::{
-    build_v3_signing_message, read_appended_manifest_checked, read_appended_ui_zip,
-    read_footer_from_path, transform_armor_v3_bytes, validate_footer_bounds, verify_v3_footer,
-    write_stripped_uninstaller, TciFooter, ARMOR_SECTION_MANIFEST, ARMOR_SECTION_UI,
-    SFX_V3_DOMAIN_SETUP, SFX_V3_DOMAIN_UNINSTALLER, TCI_FOOTER_SIZE_V3,
+    build_v3_signing_message, enforce_footer_policy, read_appended_manifest_checked,
+    read_appended_ui_zip, read_footer_from_path, transform_armor_v3_bytes,
+    validate_footer_bounds, verify_v3_footer, write_stripped_uninstaller, TciFooter,
+    ARMOR_SECTION_MANIFEST, ARMOR_SECTION_UI, SFX_V3_DOMAIN_SETUP, SFX_V3_DOMAIN_UNINSTALLER,
+    TCI_FOOTER_SIZE_V3,
 };
 use tauri_custom_installer_core::models::{
     HookAction, HookErrorPolicy, InstallManifest, UninstallOptions,
 };
 use tauri_custom_installer_core::process::check_running_process_in_dir;
-use tauri_custom_installer_core::safe_fs::{safe_remove_file, verify_path_contained_no_reparse};
+use tauri_custom_installer_core::safe_fs::{
+    create_restricted_directory, lock_verified_executable, safe_create_dir_all, safe_create_file,
+    safe_open_read, safe_remove_file, verify_path_contained_no_reparse,
+};
 use tauri_custom_installer_core::uninstaller::resolve_authoritative_uninstall_dir;
 
 struct TempDir(PathBuf);
@@ -456,4 +460,99 @@ fn safe_fs_containment_blocks_escape_attempts() {
     assert!(verify_path_contained_no_reparse(&root, &outside).is_err());
     assert!(safe_remove_file(&root, &outside).is_err());
     assert!(outside.exists());
+}
+
+#[test]
+fn restricted_dir_and_executable_lock_prevent_squatting_and_modification() {
+    let dir = TempDir::new("tci-worker-lock");
+    let worker_dir = dir.path().join("restricted");
+    create_restricted_directory(&worker_dir, false).expect("create restricted dir");
+    // Second creation on existing directory must fail (prevents squatting)
+    assert!(create_restricted_directory(&worker_dir, false).is_err());
+
+    let exe = worker_dir.join("tci-worker.exe");
+    {
+        let mut f = safe_create_file(&worker_dir, &exe).expect("create worker exe");
+        f.write_all(b"MZ_TEST_WORKER").unwrap();
+    }
+
+    let lock = lock_verified_executable(&worker_dir, &exe).expect("lock exe");
+    assert!(lock.path().exists());
+
+    // While lock is held (FILE_SHARE_READ only), opening for write must fail on Windows
+    #[cfg(target_os = "windows")]
+    {
+        assert!(std::fs::OpenOptions::new().write(true).open(&exe).is_err());
+    }
+    drop(lock);
+}
+
+#[test]
+fn external_url_validation_rejects_non_http_and_injection_chars() {
+    assert!(validate_external_url("https://example.com/docs?q=1#top").is_ok());
+    assert!(validate_external_url("http://localhost:8080/health").is_ok());
+    assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+    assert!(validate_external_url("javascript:alert(1)").is_err());
+    assert!(validate_external_url("https://example.com/\"bad").is_err());
+    assert!(validate_external_url("https://example.com/has space").is_err());
+    assert!(validate_external_url("https://example.com/\nnewline").is_err());
+}
+
+#[test]
+fn footer_policy_rejects_v1_v2_when_pinned_v3_required() {
+    let v2 = TciFooter {
+        format_version: 2,
+        is_v2_armored: true,
+        ..Default::default()
+    };
+    let v3 = TciFooter {
+        format_version: 3,
+        ..Default::default()
+    };
+    assert!(enforce_footer_policy(&v2, true).is_err());
+    assert!(enforce_footer_policy(&v2, false).is_ok());
+    assert!(enforce_footer_policy(&v3, true).is_ok());
+}
+
+#[test]
+fn safe_fs_handle_primitives_and_copy_hook_enforce_containment() {
+    let dir = TempDir::new("tci-safefs-handles");
+    let root = dir.path().join("install");
+    let sub = root.join("nested").join("dir");
+    fs::create_dir_all(&root).unwrap();
+
+    let created = safe_create_dir_all(&root, &sub).expect("safe_create_dir_all");
+    assert_eq!(created.len(), 2);
+    assert!(sub.is_dir());
+
+    let src = root.join("nested").join("src.txt");
+    {
+        let mut f = safe_create_file(&root, &src).expect("safe_create_file");
+        f.write_all(b"HANDLE_VERIFIED_DATA").unwrap();
+    }
+    let mut rd = safe_open_read(&root, &src).expect("safe_open_read");
+    let mut contents = Vec::new();
+    std::io::Read::read_to_end(&mut rd, &mut contents).unwrap();
+    assert_eq!(contents, b"HANDLE_VERIFIED_DATA");
+
+    // Outside root must fail closed
+    let outside = dir.path().join("outside.txt");
+    assert!(safe_create_file(&root, &outside).is_err());
+    assert!(safe_create_dir_all(&root, &dir.path().join("escape")).is_err());
+
+    // CopyFile hook uses handle-verified primitives inside install_dir
+    let report = run_declarative_hooks(
+        &[HookAction::CopyFile {
+            from: "nested/src.txt".to_string(),
+            to: "copied/dst.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        }],
+        &root,
+    )
+    .expect("CopyFile hook should succeed");
+    assert_eq!(report.created_files.len(), 1);
+    assert_eq!(
+        fs::read(root.join("copied").join("dst.txt")).unwrap(),
+        b"HANDLE_VERIFIED_DATA"
+    );
 }

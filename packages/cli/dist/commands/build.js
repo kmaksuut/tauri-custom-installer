@@ -3,6 +3,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.resolveAndValidateSigningKey = resolveAndValidateSigningKey;
+exports.resolveTauriUpdaterSignature = resolveTauriUpdaterSignature;
 exports.syncAppIconsToInstaller = syncAppIconsToInstaller;
 exports.runBuild = runBuild;
 const node_fs_1 = __importDefault(require("node:fs"));
@@ -15,6 +17,72 @@ const obfuscator_1 = require("../utils/obfuscator");
 const sfx_1 = require("../utils/sfx");
 const cert_1 = require("./cert");
 const init_1 = require("./init");
+function resolveAndValidateSigningKey(cwd, appConfig) {
+    let signingPrivateKeyPem;
+    const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
+    if (process.env[envKeyName]?.trim()) {
+        signingPrivateKeyPem = process.env[envKeyName].trim();
+    }
+    else if (appConfig.ed25519PrivateKeyPath) {
+        const resolvedKeyPath = node_path_1.default.resolve(cwd, appConfig.ed25519PrivateKeyPath);
+        if (!node_fs_1.default.existsSync(resolvedKeyPath)) {
+            throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
+        }
+        signingPrivateKeyPem = node_fs_1.default.readFileSync(resolvedKeyPath, 'utf8');
+    }
+    const configuredPubkey = appConfig.ed25519PublicKeyHex?.trim().toLowerCase();
+    if (!signingPrivateKeyPem) {
+        if (configuredPubkey) {
+            throw new Error(`ed25519PublicKeyHex is configured (${configuredPubkey}), but no Ed25519 private signing key (${envKeyName} or sign.ed25519PrivateKeyPath) was provided.`);
+        }
+        return {};
+    }
+    const derivedPubkeyHex = (0, sfx_1.extractRawEd25519PublicKey)(signingPrivateKeyPem)
+        .toString('hex')
+        .toLowerCase();
+    if (configuredPubkey && configuredPubkey !== derivedPubkeyHex) {
+        throw new Error(`Ed25519 public key mismatch: configured ed25519PublicKeyHex (${configuredPubkey}) does not match key derived from private signing key (${derivedPubkeyHex}).`);
+    }
+    return {
+        signingPrivateKeyPem,
+        derivedPubkeyHex,
+    };
+}
+async function resolveTauriUpdaterSignature(setupExePath, cwd) {
+    const sigPath = `${setupExePath}.sig`;
+    if (node_fs_1.default.existsSync(sigPath)) {
+        const existing = node_fs_1.default.readFileSync(sigPath, 'utf8').trim();
+        if (existing.length > 0) {
+            return existing;
+        }
+    }
+    if (!process.env.TAURI_SIGNING_PRIVATE_KEY?.trim()) {
+        return undefined;
+    }
+    const localTauriBin = node_fs_1.default.existsSync(node_path_1.default.join(cwd, 'node_modules', '.bin', 'tauri.cmd'))
+        ? node_path_1.default.join(cwd, 'node_modules', '.bin', 'tauri.cmd')
+        : node_fs_1.default.existsSync(node_path_1.default.join(cwd, 'node_modules', '.bin', 'tauri'))
+            ? node_path_1.default.join(cwd, 'node_modules', '.bin', 'tauri')
+            : null;
+    try {
+        if (localTauriBin) {
+            await (0, exec_1.runProcess)(localTauriBin, ['signer', 'sign', setupExePath], { cwd });
+        }
+        else if ((0, exec_1.tryExecOutput)('cargo', ['tauri', '-V'], cwd)) {
+            await (0, exec_1.runProcess)('cargo', ['tauri', 'signer', 'sign', setupExePath], { cwd });
+        }
+    }
+    catch {
+        return undefined;
+    }
+    if (node_fs_1.default.existsSync(sigPath)) {
+        const generated = node_fs_1.default.readFileSync(sigPath, 'utf8').trim();
+        if (generated.length > 0) {
+            return generated;
+        }
+    }
+    return undefined;
+}
 function resolveCargoTargetDir(cargoDir) {
     const metaJson = (0, exec_1.tryExecOutput)('cargo', ['metadata', '--format-version', '1', '--no-deps'], cargoDir);
     if (metaJson) {
@@ -304,9 +372,13 @@ async function runBuild(options) {
     if (node_fs_1.default.existsSync(uiDistDir)) {
         uiZipBytes = await (0, archiver_1.createZipArchive)(uiDistDir, uiZipPath);
     }
+    const { signingPrivateKeyPem, derivedPubkeyHex } = resolveAndValidateSigningKey(cwd, appConfig);
     // Step 4: Resolve or compile runtime stub and assemble single-file SFX executable
     console.log(picocolors_1.default.blue(`\n[4/4] Assembling standalone setup executable...`));
-    const runtimeExePath = await resolveOrBuildRuntimeExecutable(cwd, installerDir, appConfig, isRelease);
+    if (isRelease && !derivedPubkeyHex) {
+        console.log(picocolors_1.default.yellow('  ⚠ Release build has no Ed25519 publisher signing key configured; runtime will not be publisher-pinned. Run `tci cert keygen` and set TCI_SIGNING_PRIVATE_KEY for SFX V3 verification.'));
+    }
+    const runtimeExePath = await resolveOrBuildRuntimeExecutable(cwd, installerDir, appConfig, isRelease, derivedPubkeyHex, options.allowUnpinned);
     const outputDist = node_path_1.default.resolve(cwd, appConfig.outputDir || './dist');
     node_fs_1.default.mkdirSync(outputDist, { recursive: true });
     const setupExeName = `${appConfig.appName.replace(/\s+/g, '-')}-Setup-${appConfig.version}-${archLabel}.exe`;
@@ -339,18 +411,6 @@ async function runBuild(options) {
         addToPath: appConfig.addToPath,
         certificates: stagedCertificates,
     };
-    let signingPrivateKeyPem;
-    const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
-    if (process.env[envKeyName]?.trim()) {
-        signingPrivateKeyPem = process.env[envKeyName].trim();
-    }
-    else if (appConfig.ed25519PrivateKeyPath) {
-        const resolvedKeyPath = node_path_1.default.resolve(cwd, appConfig.ed25519PrivateKeyPath);
-        if (!node_fs_1.default.existsSync(resolvedKeyPath)) {
-            throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
-        }
-        signingPrivateKeyPem = node_fs_1.default.readFileSync(resolvedKeyPath, 'utf8');
-    }
     const sfxResult = (0, sfx_1.buildSfxExecutable)({
         runtimeExePath,
         uiZipPath: uiZipBytes > 0 ? uiZipPath : null,
@@ -374,13 +434,19 @@ async function runBuild(options) {
     }
     // Optional Updater Artifact (`latest.json`)
     if (appConfig.createUpdaterArtifacts) {
+        const minisignSignature = await resolveTauriUpdaterSignature(finalSetupPath, cwd);
+        if (!minisignSignature) {
+            console.log(picocolors_1.default.yellow('  ⚠ Updater latest.json: no Tauri minisign .sig found (set TAURI_SIGNING_PRIVATE_KEY or sign with `tauri signer sign`); omitting `signature` rather than writing raw SHA-256.'));
+        }
+        const platformKey = `windows-${archLabel === 'arm64' ? 'aarch64' : archLabel === 'x86' ? 'i686' : 'x86_64'}`;
         const latestJson = {
             version: appConfig.version,
             notes: `${appConfig.appName} v${appConfig.version}`,
             pub_date: new Date().toISOString(),
             platforms: {
-                [`windows-${archLabel === 'arm64' ? 'aarch64' : archLabel === 'x86' ? 'i686' : 'x86_64'}`]: {
-                    signature: sfxResult.setupSha256Hex,
+                [platformKey]: {
+                    ...(minisignSignature ? { signature: minisignSignature } : {}),
+                    sha256: sfxResult.setupSha256Hex,
                     url: setupExeName,
                 },
             },
@@ -456,18 +522,18 @@ async function buildMainTauriApp(cwd, mainTauriDir, pm, isRelease) {
     ];
     await (0, exec_1.runProcess)('cargo', cargoArgs, { cwd: mainTauriDir });
 }
-async function resolveOrBuildRuntimeExecutable(cwd, installerDir, appConfig, isRelease) {
+async function resolveOrBuildRuntimeExecutable(_cwd, installerDir, appConfig, isRelease, pinnedPubkeyHex, allowUnpinned) {
     const profileDirName = isRelease ? 'release' : 'debug';
     // 1. Explicit TCI_RUNTIME_PATH environment variable
     if (process.env.TCI_RUNTIME_PATH && node_fs_1.default.existsSync(process.env.TCI_RUNTIME_PATH)) {
         return process.env.TCI_RUNTIME_PATH;
     }
-    // 2. Packaged prebuilt runtime inside CLI vendor folder
     const vendorRuntime = node_path_1.default.join((0, init_1.getCliRootDir)(), 'vendor', 'runtime', 'tci-runtime.exe');
-    if (node_fs_1.default.existsSync(vendorRuntime)) {
+    // 2. When no publisher key pinning is configured, reuse packaged prebuilt runtime if present
+    if (!pinnedPubkeyHex && node_fs_1.default.existsSync(vendorRuntime)) {
         return vendorRuntime;
     }
-    // 3. If installer/src-tauri exists, build or reuse its binary
+    // 3. If installer/src-tauri exists, build (or recompile with pinned key) its runtime binary
     const installerTauriDir = node_path_1.default.join(installerDir, 'src-tauri');
     if (node_fs_1.default.existsSync(installerTauriDir)) {
         // Ensure placeholder payload exists for legacy build.rs if present
@@ -486,13 +552,23 @@ async function resolveOrBuildRuntimeExecutable(cwd, installerDir, appConfig, isR
         const exactBinName = pkgMatch?.[1] ? `${pkgMatch[1]}.exe` : null;
         const targetDir = resolveCargoTargetDir(installerTauriDir);
         const binDir = node_path_1.default.join(targetDir, profileDirName);
-        // Check if prebuilt `tci-runtime.exe` already exists in workspace target dir
-        const prebuiltRuntime = node_path_1.default.join(binDir, 'tci-runtime.exe');
-        if (node_fs_1.default.existsSync(prebuiltRuntime)) {
-            return prebuiltRuntime;
+        if (!pinnedPubkeyHex) {
+            const prebuiltRuntime = node_path_1.default.join(binDir, 'tci-runtime.exe');
+            if (node_fs_1.default.existsSync(prebuiltRuntime)) {
+                return prebuiltRuntime;
+            }
+        }
+        else {
+            console.log(picocolors_1.default.cyan(`  🔒 Compiling publisher-pinned runtime (TCI_TRUSTED_PUBKEY_HEX=${pinnedPubkeyHex.slice(0, 12)}..., TCI_REQUIRE_PINNED_V3=1)...`));
         }
         await (0, exec_1.runProcess)('cargo', ['build', ...(isRelease ? ['--release'] : []), '--features', 'tauri/custom-protocol'], {
             cwd: installerTauriDir,
+            env: pinnedPubkeyHex
+                ? {
+                    TCI_TRUSTED_PUBKEY_HEX: pinnedPubkeyHex,
+                    TCI_REQUIRE_PINNED_V3: '1',
+                }
+                : undefined,
         });
         if (exactBinName && node_fs_1.default.existsSync(node_path_1.default.join(binDir, exactBinName))) {
             return node_path_1.default.join(binDir, exactBinName);
@@ -509,6 +585,13 @@ async function resolveOrBuildRuntimeExecutable(cwd, installerDir, appConfig, isR
                 return node_path_1.default.join(binDir, found);
             }
         }
+    }
+    if (pinnedPubkeyHex && node_fs_1.default.existsSync(vendorRuntime)) {
+        if (allowUnpinned) {
+            console.log(picocolors_1.default.yellow('  ⚠ --allow-unpinned enabled: falling back to unpinned prebuilt tci-runtime.exe (publisher identity is NOT compile-time pinned!).'));
+            return vendorRuntime;
+        }
+        throw new Error(`Ed25519 signing key is configured (${pinnedPubkeyHex.slice(0, 12)}...), but no installer/src-tauri crate was found to compile a publisher-pinned runtime. Either provide installer/src-tauri, set TCI_RUNTIME_PATH to a runtime compiled with TCI_TRUSTED_PUBKEY_HEX=${pinnedPubkeyHex}, or pass --allow-unpinned.`);
     }
     throw new Error(`Could not locate or build installer runtime executable. Set TCI_RUNTIME_PATH or ensure Rust/Cargo is installed.`);
 }

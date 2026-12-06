@@ -67,7 +67,7 @@ Edit `tci.config.json` to customize metadata, install scope, bundled certificate
 ```
 
 ### Configuration Tips
-- **`obfuscate`**: Defaults to `true` on release builds (`tci build`). Removes sourcemaps, strips comments, encodes JS strings, and enables V2 SHA-256 CTR SFX armoring. Pass `false` only when inspecting debug builds.
+- **`obfuscate`**: Defaults to `true` on release builds (`tci build`). Removes sourcemaps, strips comments, encodes JS strings, and enables SHA-256 CTR SFX armoring (obfuscation, not confidentiality encryption). Pass `false` only when inspecting debug builds.
 - **`certificates`**: Bundles `.cer` / `.crt` files into `.tci/certs/` during packaging and installs them natively into Windows CryptoAPI stores (`Root`, `TrustedPublisher`, `CA`, or `My`) on install. Always pin `sha256Thumbprint` in production.
 - **Certificate Helpers**: Run `tci cert check` to verify Windows SDK `signtool.exe` availability, `tci cert generate` for local self-signed test certs, or `tci cert verify ./certs/acme-ca.cer` to inspect SHA-256 thumbprints.
 

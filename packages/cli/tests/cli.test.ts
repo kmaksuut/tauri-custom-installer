@@ -4,7 +4,11 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { generateDevCertificate, parseCertificateFile } from '../src/commands/cert';
-import { syncAppIconsToInstaller } from '../src/commands/build';
+import {
+  resolveAndValidateSigningKey,
+  resolveTauriUpdaterSignature,
+  syncAppIconsToInstaller,
+} from '../src/commands/build';
 import { runClean } from '../src/commands/clean';
 import { splitCommandLine, escapeCmdBatchArg } from '../src/utils/exec';
 import { createPayloadArchiveDetailed } from '../src/utils/archiver';
@@ -248,5 +252,50 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(escaped).toContain('^)');
     expect(escaped).toContain('^!');
     expect(escaped).toContain('^%');
+  });
+
+  it('derives and validates Ed25519 signing/pinning key pairs via resolveAndValidateSigningKey', () => {
+    const dir = makeTempDir('tci-cli-key-pin-');
+    const kp = generateEd25519Keypair();
+    const keyPath = path.join(dir, 'ed25519.key.pem');
+    fs.writeFileSync(keyPath, kp.privateKeyPem);
+
+    const resolved = resolveAndValidateSigningKey(dir, {
+      ed25519PrivateKeyPath: './ed25519.key.pem',
+      ed25519PublicKeyHex: kp.publicKeyHex,
+    });
+    expect(resolved.derivedPubkeyHex).toBe(kp.publicKeyHex);
+    expect(resolved.signingPrivateKeyPem).toContain('BEGIN PRIVATE KEY');
+
+    expect(() =>
+      resolveAndValidateSigningKey(dir, {
+        ed25519PrivateKeyPath: './ed25519.key.pem',
+        ed25519PublicKeyHex: '00'.repeat(32),
+      })
+    ).toThrow(/mismatch/i);
+
+    expect(() =>
+      resolveAndValidateSigningKey(dir, {
+        ed25519PublicKeyHex: kp.publicKeyHex,
+      })
+    ).toThrow(/no Ed25519 private signing key/i);
+  });
+
+  it('reads real .sig updater signatures and returns undefined rather than raw SHA-256 when absent', async () => {
+    const dir = makeTempDir('tci-cli-updater-sig-');
+    const exePath = path.join(dir, 'MyApp-Setup.exe');
+    fs.writeFileSync(exePath, 'MZ');
+
+    const prevKey = process.env.TAURI_SIGNING_PRIVATE_KEY;
+    delete process.env.TAURI_SIGNING_PRIVATE_KEY;
+    try {
+      expect(await resolveTauriUpdaterSignature(exePath, dir)).toBeUndefined();
+      fs.writeFileSync(`${exePath}.sig`, 'dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=\n');
+      expect(await resolveTauriUpdaterSignature(exePath, dir)).toBe(
+        'dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo='
+      );
+    } finally {
+      if (prevKey !== undefined) process.env.TAURI_SIGNING_PRIVATE_KEY = prevKey;
+    }
   });
 });

@@ -22,17 +22,17 @@ Traditional installers run rigid 1990s scripts (NSIS) or download massive 100MB+
 |                                  YourApp-Setup.exe                                      |
 +-----------------------------------------------------------------------------------------+
 | [1] tci-runtime.exe (Lightweight Tauri v2 Rust executable stub)                         |
-| [2] ui.zip          (Compiled Svelte/React/Vue/3D wizard — Encrypted via SHA-256 CTR)   |
+| [2] ui.zip          (Compiled Svelte/React/Vue/3D wizard — SHA-256 CTR armored)         |
 | [3] payload archive (Compressed application files: .tar.zst or .zip)                    |
-| [4] manifest.json   (Authoritative app metadata & registry hooks — SHA-256 CTR encrypted)|
-| [5] 136-byte Footer (Byte offsets, payload SHA-256, UI SHA-256, V2 armor signature)     |
+| [4] manifest.json   (Authoritative app metadata & registry hooks — SHA-256 CTR armored) |
+| [5] 360-byte V3 Footer (Offsets, digests, Ed25519 pubkey & signatures; 136-byte legacy) |
 | [6] [Optional]      (Appended Authenticode PKCS#7 code signature from signtool)         |
 +-----------------------------------------------------------------------------------------+
 ```
 
 ### What happens when the user double-clicks `YourApp-Setup.exe`?
-1. **Instant Launch**: `tci-runtime.exe` starts immediately and scans its own binary backwards to read the 136-byte footer.
-2. **In-Memory Decryption**: The UI bundle (`ui.zip`) is decrypted in memory using symmetric SHA-256 CTR stream ciphering bound to the binary digests.
+1. **Instant Launch**: `tci-runtime.exe` starts immediately and scans its own binary backwards to read the 360-byte SFX V3 footer (or 136-byte V1/V2 footer when unpinned).
+2. **Integrity & In-Memory Unarmoring**: For SFX V3, `tci-runtime.exe` verifies the runtime digest and Ed25519 publisher signature (`TCI_TRUSTED_PUBKEY_HEX` when pinned), then unarmors `ui.zip` and `manifest.json` in RAM via SHA-256 CTR. *(Note: SHA-256 CTR armoring is an obfuscation/packaging transform, **not** confidentiality encryption — never embed secrets, API keys, or private keys in UI bundles or manifests.)*
 3. **Embedded Custom Protocol**: The installer UI loads over `tci://localhost/` directly from RAM without touching the hard drive.
 4. **Authoritative Trust Boundary**: Rust core enforces all security invariants. Malicious frontend IPC tampering cannot alter installation targets or registry keys.
 5. **Streaming Zero-Copy Extraction**: Gigabytes of files decompress in streaming chunks ($O(1)$ RAM usage) with automatic transactional rollback on error.
@@ -123,7 +123,7 @@ npx tci build
 bun run installer:build   # or: npm run installer:build
 ```
 
-This compiles your Tauri app, obfuscates the frontend JavaScript, encrypts the SFX V2 sections, verifies certificates, and outputs your final installer to `target/tci/<AppName>-Setup.exe`.
+This compiles your Tauri app, obfuscates the frontend JavaScript, applies SFX V3 Ed25519 signing + SHA-256 CTR armoring (or V2 armoring when unkeyed), verifies certificates, and outputs your final installer to `dist/<AppName>-Setup-<version>-<arch>.exe`.
 
 ---
 
@@ -266,7 +266,7 @@ If your application requires target Windows machines to trust an internal CA, lo
    ```
 
 #### How the Bundled Installation Works:
-1. **At Build Time (`tci build`)**: The CLI parses the certificate, verifies that its SHA-256 digest matches `sha256Thumbprint`, stages it into `.tci/certs/`, and writes it into the encrypted SFX `manifest.json`.
+1. **At Build Time (`tci build`)**: The CLI parses the certificate, verifies that its SHA-256 digest matches `sha256Thumbprint`, stages it into `.tci/certs/`, and embeds it into the armored SFX `manifest.json`.
 2. **At Install Time (on the target PC)**: Rust core (`packages/core/src/certs.rs`):
    - Re-verifies the certificate's ASN.1 DER structure and pinned SHA-256 thumbprint.
    - Rejects any file path attempting path traversal (`..`) or NTFS junction/symlink escapes.
@@ -282,7 +282,7 @@ If your application requires target Windows machines to trust an internal CA, lo
 | --- | --- | --- |
 | `tci init` | — | Scaffold installer UI template, `tci.config.json`, and `.gitignore` rules |
 | `tci dev` | — | Launch browser HMR simulator or native sandboxed window (`--tauri`) |
-| `tci build` | — | Package single-file SFX V2 armored & signed Windows `-Setup.exe` |
+| `tci build` | — | Package single-file SFX V3 signed / V2 armored Windows `-Setup.exe` |
 | `tci cert check` | — | Locate Windows SDK `signtool.exe` |
 | `tci cert generate` | — | Create local self-signed `.pfx` / `.cer` certificate for development |
 | `tci cert keygen` | — | Generate Ed25519 publisher signing keypair for SFX V3 |
@@ -305,7 +305,7 @@ If your application requires target Windows machines to trust an internal CA, lo
   "executableName": "acme-studio.exe",
   "uiRoot": "./installer",
   "installMode": "perUser", // "perUser" | "perMachine" | "both"
-  "obfuscate": true,        // Strips sourcemaps, encodes JS strings, enables SFX V2 armor
+  "obfuscate": true,        // Strips sourcemaps, encodes JS strings, enables SFX CTR armor
   "certificates": [
     {
       "path": "./certs/root-ca.cer",
@@ -326,9 +326,9 @@ If your application requires target Windows machines to trust an internal CA, lo
 
 ## 📦 Monorepo Architecture
 
-- [`packages/core`](./packages/core/README.md) (`tauri-custom-installer-core`): Rust SFX V1/V2 engine, `SectionReader`, `.tar.zst`/`.zip` transactional extractor, Win32 COM/CryptoAPI OS integration, Registry sandbox, and `tci://` protocol handler.
+- [`packages/core`](./packages/core/README.md) (`tauri-custom-installer-core`): Rust SFX V1/V2/V3 engine, `SectionReader`, `.tar.zst`/`.zip` handle-verified transactional extractor, Win32 COM/CryptoAPI OS integration, Registry sandbox, and `tci://` protocol handler.
 - [`packages/client`](./packages/client/README.md) (`@tauri-custom-installer/client`): Framework-agnostic SDK (`InstallerApi`, `createInstallerStore`, simulator driver, RTL/i18n) + React/Svelte/Vue/Solid bindings.
-- [`packages/cli`](./packages/cli/README.md) (`@tauri-custom-installer/cli`): `tci` CLI for scaffolding, obfuscation, SFX V2 packaging, certificates, signing, and WinGet generation.
+- [`packages/cli`](./packages/cli/README.md) (`@tauri-custom-installer/cli`): `tci` CLI for scaffolding, obfuscation, SFX V3/V2 packaging, certificates, signing, and WinGet generation.
 - [`packages/runtime`](./packages/runtime/Cargo.toml) (`tci-runtime`): Minimal Tauri v2 runtime executable embedded at the head of Single-File SFX binaries.
 - [Architecture Deep-Dive](./docs/ARCHITECTURE.md) | [Integration Guide](./docs/INTEGRATION_GUIDE.md) | [Security Policy](./SECURITY.md) | [CI/CD Guide](./docs/CI_CD.md) | [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md) | [llms.txt](./llms.txt)
 

@@ -6,7 +6,10 @@ use crate::extractor::{read_install_manifest, sanitize_archive_entry_path};
 use crate::models::{InstallManifest, UninstallOptions, UninstallProgress};
 use crate::process::close_running_app_processes_strict;
 use crate::registry::{check_existing_installation_with_name, restore_and_remove_registry_entries};
-use crate::safe_fs::{safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse};
+use crate::safe_fs::{
+    create_restricted_directory, lock_verified_executable, safe_remove_empty_dir, safe_remove_file,
+    verify_path_contained_no_reparse,
+};
 use crate::shortcuts::remove_shortcuts;
 
 pub use crate::safe_fs::is_reparse_point;
@@ -306,50 +309,96 @@ pub fn purge_application_user_data(app_id: &str, app_name: &str) {
 fn spawn_cleanup_worker(install_dir: &Path, app_id: &str, app_name: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(current_exe) = std::env::current_exe() {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let worker_dir = std::env::temp_dir().join(format!(
-                "tci-cleanup-{}-{}",
-                std::process::id(),
-                nonce
-            ));
-            let _ = fs::create_dir_all(&worker_dir);
-            let worker_exe = worker_dir.join("tci-worker.exe");
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("Failed locating current uninstaller executable: {}", e))?;
+        let elevated = crate::commands::is_process_elevated();
 
-            // Copy only the stripped runtime stub (without payload) if footer exists
-            let _ = crate::footer::write_stripped_uninstaller(&current_exe, &worker_exe);
+        let base_dir = if elevated {
+            let program_data = std::env::var_os("ProgramData")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("Temp")))
+                .unwrap_or_else(std::env::temp_dir);
+            let container = program_data.join("tci-cleanup");
+            if !container.exists() {
+                create_restricted_directory(&container, true)?;
+            } else if is_reparse_point(&container) {
+                return Err(format!(
+                    "SECURITY: Cleanup container {:?} is a reparse point.",
+                    container
+                ));
+            }
+            container
+        } else {
+            let local_base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+            let container = local_base.join("tci-cleanup");
+            if !container.exists() {
+                create_restricted_directory(&container, false)?;
+            } else if is_reparse_point(&container) {
+                return Err(format!(
+                    "SECURITY: Cleanup container {:?} is a reparse point.",
+                    container
+                ));
+            }
+            container
+        };
 
-            // Schedule reboot cleanup of the temp worker via Win32 MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)
-            schedule_delete_on_reboot(&worker_exe);
-            schedule_delete_on_reboot(&worker_dir);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let worker_dir = base_dir.join(format!("w-{}-{}", std::process::id(), nonce));
+        create_restricted_directory(&worker_dir, elevated)?;
 
-            let mut cmd = Command::new(&worker_exe);
-            cmd.args([
-                "--worker-cleanup",
-                install_dir.to_str().unwrap_or_default(),
-                app_id,
-                app_name,
-            ]);
-
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-
-            cmd.spawn()
-                .map_err(|e| format!("Failed to spawn cleanup worker: {}", e))?;
-            return Ok(());
+        let worker_exe = worker_dir.join("tci-worker.exe");
+        if let Err(err) = crate::footer::write_stripped_uninstaller(&current_exe, &worker_exe) {
+            let _ = fs::remove_dir_all(&worker_dir);
+            return Err(err);
         }
+
+        let exe_lock = match lock_verified_executable(&worker_dir, &worker_exe) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = fs::remove_file(&worker_exe);
+                let _ = fs::remove_dir(&worker_dir);
+                return Err(err);
+            }
+        };
+
+        let mut cmd = Command::new(exe_lock.path());
+        cmd.args([
+            "--worker-cleanup",
+            install_dir.to_str().unwrap_or_default(),
+            app_id,
+            app_name,
+        ]);
+
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let spawn_res = cmd.spawn();
+        drop(exe_lock);
+        if let Err(e) = spawn_res {
+            let _ = fs::remove_file(&worker_exe);
+            let _ = fs::remove_dir(&worker_dir);
+            return Err(format!("Failed to spawn cleanup worker: {}", e));
+        }
+
+        // Schedule reboot cleanup of the worker directory in case the child exits abnormally
+        schedule_delete_on_reboot(&worker_exe);
+        schedule_delete_on_reboot(&worker_dir);
+        Ok(())
     }
 
-    let _ = app_id;
-    let _ = app_name;
-    let uninst = install_dir.join("uninstall.exe");
-    let _ = safe_remove_file(install_dir, &uninst);
-    let _ = fs::remove_dir(install_dir);
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app_id;
+        let _ = app_name;
+        let uninst = install_dir.join("uninstall.exe");
+        let _ = safe_remove_file(install_dir, &uninst);
+        let _ = fs::remove_dir(install_dir);
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,8 +12,8 @@ use crate::footer::{
 };
 use crate::models::{AppManifest, InstallManifest, InstallProgress, InstalledFileEntry};
 use crate::safe_fs::{
-    atomic_write_file, is_reparse_point, safe_remove_empty_dir, safe_remove_file,
-    verify_path_contained_no_reparse,
+    atomic_write_file, is_reparse_point, safe_create_dir_all, safe_create_file,
+    safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
 };
 
 static EMBEDDED_PAYLOAD: OnceLock<&'static [u8]> = OnceLock::new();
@@ -479,8 +479,7 @@ where
         check_extraction_limits(0, bytes_extracted, files_completed + 1)?;
         backup_if_exists(&out_path, target_dir, backup_dir, backed_up_files, created_files)?;
 
-        let mut outfile = File::create(&out_path)
-            .map_err(|e| format!("Failed to create file {:?}: {}", out_path, e))?;
+        let mut outfile = safe_create_file(target_dir, &out_path)?;
         let mut hasher = Sha256::new();
         let mut file_size: u64 = 0;
         let mut buffer = vec![0u8; 262_144]; // 256 KB buffer for fast I/O
@@ -618,8 +617,7 @@ where
             check_extraction_limits(0, bytes_extracted, files_completed)?;
             backup_if_exists(&out_path, target_dir, backup_dir, backed_up_files, created_files)?;
 
-            let mut outfile = File::create(&out_path)
-                .map_err(|e| format!("Failed to create file {:?}: {}", out_path, e))?;
+            let mut outfile = safe_create_file(target_dir, &out_path)?;
 
             let mut hasher = Sha256::new();
             let mut file_size: u64 = 0;
@@ -690,6 +688,9 @@ fn ensure_dir_tracked(
     if dir == target_root {
         return Ok(());
     }
+    let newly_created = safe_create_dir_all(target_root, dir)?;
+    created_dirs.extend(newly_created);
+
     let mut stack = Vec::new();
     let mut curr = dir;
     while curr != target_root && curr.starts_with(target_root) {
@@ -700,18 +701,6 @@ fn ensure_dir_tracked(
         }
     }
     for d in stack.into_iter().rev() {
-        if d.exists() {
-            if is_reparse_point(&d) {
-                return Err(format!(
-                    "Refusing to traverse symlink or reparse point directory: {:?}",
-                    d
-                ));
-            }
-        } else {
-            fs::create_dir_all(&d)
-                .map_err(|e| format!("Failed to create directory {:?}: {}", d, e))?;
-            created_dirs.push(d.clone());
-        }
         if let Ok(rel) = d.strip_prefix(target_root) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             if !rel_s.is_empty() && !manifest_dirs.contains(&rel_s) {
@@ -798,8 +787,7 @@ pub fn write_install_manifest(manifest: &InstallManifest) -> Result<(), String> 
     let install_dir = Path::new(&manifest.install_dir);
     let tci_dir = install_dir.join(".tci");
     verify_path_contained_no_reparse(install_dir, &tci_dir)?;
-    fs::create_dir_all(&tci_dir)
-        .map_err(|e| format!("Failed to create .tci manifest directory: {}", e))?;
+    safe_create_dir_all(install_dir, &tci_dir)?;
     verify_path_contained_no_reparse(install_dir, &tci_dir)?;
 
     let json = serde_json::to_vec_pretty(manifest)

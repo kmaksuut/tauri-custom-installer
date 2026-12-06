@@ -5,7 +5,7 @@ import { createPayloadArchiveDetailed, createZipArchive } from '../utils/archive
 import { type AppConfig, detectAppConfig, detectPackageManager } from '../utils/config';
 import { runProcess, splitCommandLine, tryExecOutput } from '../utils/exec';
 import { obfuscateUiBundleDirectory } from '../utils/obfuscator';
-import { buildSfxExecutable } from '../utils/sfx';
+import { buildSfxExecutable, extractRawEd25519PublicKey } from '../utils/sfx';
 import { findSignToolExecutable, parseCertificateFile } from './cert';
 import { getCliRootDir } from './init';
 
@@ -15,7 +15,99 @@ export interface BuildOptions {
   skipAppBuild?: boolean;
   arch?: string;
   sign?: boolean;
+  allowUnpinned?: boolean;
   dryRun?: boolean;
+}
+
+export interface ResolvedSigningKey {
+  signingPrivateKeyPem?: string;
+  derivedPubkeyHex?: string;
+}
+
+export function resolveAndValidateSigningKey(
+  cwd: string,
+  appConfig: Pick<
+    AppConfig,
+    'ed25519PrivateKeyEnv' | 'ed25519PrivateKeyPath' | 'ed25519PublicKeyHex'
+  >
+): ResolvedSigningKey {
+  let signingPrivateKeyPem: string | undefined;
+  const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
+  if (process.env[envKeyName]?.trim()) {
+    signingPrivateKeyPem = process.env[envKeyName]!.trim();
+  } else if (appConfig.ed25519PrivateKeyPath) {
+    const resolvedKeyPath = path.resolve(cwd, appConfig.ed25519PrivateKeyPath);
+    if (!fs.existsSync(resolvedKeyPath)) {
+      throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
+    }
+    signingPrivateKeyPem = fs.readFileSync(resolvedKeyPath, 'utf8');
+  }
+
+  const configuredPubkey = appConfig.ed25519PublicKeyHex?.trim().toLowerCase();
+  if (!signingPrivateKeyPem) {
+    if (configuredPubkey) {
+      throw new Error(
+        `ed25519PublicKeyHex is configured (${configuredPubkey}), but no Ed25519 private signing key (${envKeyName} or sign.ed25519PrivateKeyPath) was provided.`
+      );
+    }
+    return {};
+  }
+
+  const derivedPubkeyHex = extractRawEd25519PublicKey(signingPrivateKeyPem)
+    .toString('hex')
+    .toLowerCase();
+
+  if (configuredPubkey && configuredPubkey !== derivedPubkeyHex) {
+    throw new Error(
+      `Ed25519 public key mismatch: configured ed25519PublicKeyHex (${configuredPubkey}) does not match key derived from private signing key (${derivedPubkeyHex}).`
+    );
+  }
+
+  return {
+    signingPrivateKeyPem,
+    derivedPubkeyHex,
+  };
+}
+
+export async function resolveTauriUpdaterSignature(
+  setupExePath: string,
+  cwd: string
+): Promise<string | undefined> {
+  const sigPath = `${setupExePath}.sig`;
+  if (fs.existsSync(sigPath)) {
+    const existing = fs.readFileSync(sigPath, 'utf8').trim();
+    if (existing.length > 0) {
+      return existing;
+    }
+  }
+
+  if (!process.env.TAURI_SIGNING_PRIVATE_KEY?.trim()) {
+    return undefined;
+  }
+
+  const localTauriBin = fs.existsSync(path.join(cwd, 'node_modules', '.bin', 'tauri.cmd'))
+    ? path.join(cwd, 'node_modules', '.bin', 'tauri.cmd')
+    : fs.existsSync(path.join(cwd, 'node_modules', '.bin', 'tauri'))
+      ? path.join(cwd, 'node_modules', '.bin', 'tauri')
+      : null;
+
+  try {
+    if (localTauriBin) {
+      await runProcess(localTauriBin, ['signer', 'sign', setupExePath], { cwd });
+    } else if (tryExecOutput('cargo', ['tauri', '-V'], cwd)) {
+      await runProcess('cargo', ['tauri', 'signer', 'sign', setupExePath], { cwd });
+    }
+  } catch {
+    return undefined;
+  }
+
+  if (fs.existsSync(sigPath)) {
+    const generated = fs.readFileSync(sigPath, 'utf8').trim();
+    if (generated.length > 0) {
+      return generated;
+    }
+  }
+  return undefined;
 }
 
 interface StagedFileInfo {
@@ -397,13 +489,27 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     uiZipBytes = await createZipArchive(uiDistDir, uiZipPath);
   }
 
+  const { signingPrivateKeyPem, derivedPubkeyHex } = resolveAndValidateSigningKey(
+    cwd,
+    appConfig
+  );
+
   // Step 4: Resolve or compile runtime stub and assemble single-file SFX executable
   console.log(pc.blue(`\n[4/4] Assembling standalone setup executable...`));
+  if (isRelease && !derivedPubkeyHex) {
+    console.log(
+      pc.yellow(
+        '  ⚠ Release build has no Ed25519 publisher signing key configured; runtime will not be publisher-pinned. Run `tci cert keygen` and set TCI_SIGNING_PRIVATE_KEY for SFX V3 verification.'
+      )
+    );
+  }
   const runtimeExePath = await resolveOrBuildRuntimeExecutable(
     cwd,
     installerDir,
     appConfig,
-    isRelease
+    isRelease,
+    derivedPubkeyHex,
+    options.allowUnpinned
   );
 
   const outputDist = path.resolve(cwd, appConfig.outputDir || './dist');
@@ -442,18 +548,6 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     certificates: stagedCertificates,
   };
 
-  let signingPrivateKeyPem: string | undefined;
-  const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
-  if (process.env[envKeyName]?.trim()) {
-    signingPrivateKeyPem = process.env[envKeyName]!.trim();
-  } else if (appConfig.ed25519PrivateKeyPath) {
-    const resolvedKeyPath = path.resolve(cwd, appConfig.ed25519PrivateKeyPath);
-    if (!fs.existsSync(resolvedKeyPath)) {
-      throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
-    }
-    signingPrivateKeyPem = fs.readFileSync(resolvedKeyPath, 'utf8');
-  }
-
   const sfxResult = buildSfxExecutable({
     runtimeExePath,
     uiZipPath: uiZipBytes > 0 ? uiZipPath : null,
@@ -482,13 +576,23 @@ export async function runBuild(options: BuildOptions): Promise<void> {
 
   // Optional Updater Artifact (`latest.json`)
   if (appConfig.createUpdaterArtifacts) {
+    const minisignSignature = await resolveTauriUpdaterSignature(finalSetupPath, cwd);
+    if (!minisignSignature) {
+      console.log(
+        pc.yellow(
+          '  ⚠ Updater latest.json: no Tauri minisign .sig found (set TAURI_SIGNING_PRIVATE_KEY or sign with `tauri signer sign`); omitting `signature` rather than writing raw SHA-256.'
+        )
+      );
+    }
+    const platformKey = `windows-${archLabel === 'arm64' ? 'aarch64' : archLabel === 'x86' ? 'i686' : 'x86_64'}`;
     const latestJson = {
       version: appConfig.version,
       notes: `${appConfig.appName} v${appConfig.version}`,
       pub_date: new Date().toISOString(),
       platforms: {
-        [`windows-${archLabel === 'arm64' ? 'aarch64' : archLabel === 'x86' ? 'i686' : 'x86_64'}`]: {
-          signature: sfxResult.setupSha256Hex,
+        [platformKey]: {
+          ...(minisignSignature ? { signature: minisignSignature } : {}),
+          sha256: sfxResult.setupSha256Hex,
           url: setupExeName,
         },
       },
@@ -597,10 +701,12 @@ async function buildMainTauriApp(
 }
 
 async function resolveOrBuildRuntimeExecutable(
-  cwd: string,
+  _cwd: string,
   installerDir: string,
   appConfig: AppConfig,
-  isRelease: boolean
+  isRelease: boolean,
+  pinnedPubkeyHex?: string,
+  allowUnpinned?: boolean
 ): Promise<string> {
   const profileDirName = isRelease ? 'release' : 'debug';
 
@@ -609,13 +715,14 @@ async function resolveOrBuildRuntimeExecutable(
     return process.env.TCI_RUNTIME_PATH;
   }
 
-  // 2. Packaged prebuilt runtime inside CLI vendor folder
   const vendorRuntime = path.join(getCliRootDir(), 'vendor', 'runtime', 'tci-runtime.exe');
-  if (fs.existsSync(vendorRuntime)) {
+
+  // 2. When no publisher key pinning is configured, reuse packaged prebuilt runtime if present
+  if (!pinnedPubkeyHex && fs.existsSync(vendorRuntime)) {
     return vendorRuntime;
   }
 
-  // 3. If installer/src-tauri exists, build or reuse its binary
+  // 3. If installer/src-tauri exists, build (or recompile with pinned key) its runtime binary
   const installerTauriDir = path.join(installerDir, 'src-tauri');
   if (fs.existsSync(installerTauriDir)) {
     // Ensure placeholder payload exists for legacy build.rs if present
@@ -637,10 +744,17 @@ async function resolveOrBuildRuntimeExecutable(
     const targetDir = resolveCargoTargetDir(installerTauriDir);
     const binDir = path.join(targetDir, profileDirName);
 
-    // Check if prebuilt `tci-runtime.exe` already exists in workspace target dir
-    const prebuiltRuntime = path.join(binDir, 'tci-runtime.exe');
-    if (fs.existsSync(prebuiltRuntime)) {
-      return prebuiltRuntime;
+    if (!pinnedPubkeyHex) {
+      const prebuiltRuntime = path.join(binDir, 'tci-runtime.exe');
+      if (fs.existsSync(prebuiltRuntime)) {
+        return prebuiltRuntime;
+      }
+    } else {
+      console.log(
+        pc.cyan(
+          `  🔒 Compiling publisher-pinned runtime (TCI_TRUSTED_PUBKEY_HEX=${pinnedPubkeyHex.slice(0, 12)}..., TCI_REQUIRE_PINNED_V3=1)...`
+        )
+      );
     }
 
     await runProcess(
@@ -648,6 +762,12 @@ async function resolveOrBuildRuntimeExecutable(
       ['build', ...(isRelease ? ['--release'] : []), '--features', 'tauri/custom-protocol'],
       {
         cwd: installerTauriDir,
+        env: pinnedPubkeyHex
+          ? {
+              TCI_TRUSTED_PUBKEY_HEX: pinnedPubkeyHex,
+              TCI_REQUIRE_PINNED_V3: '1',
+            }
+          : undefined,
       }
     );
 
@@ -670,6 +790,20 @@ async function resolveOrBuildRuntimeExecutable(
         return path.join(binDir, found);
       }
     }
+  }
+
+  if (pinnedPubkeyHex && fs.existsSync(vendorRuntime)) {
+    if (allowUnpinned) {
+      console.log(
+        pc.yellow(
+          '  ⚠ --allow-unpinned enabled: falling back to unpinned prebuilt tci-runtime.exe (publisher identity is NOT compile-time pinned!).'
+        )
+      );
+      return vendorRuntime;
+    }
+    throw new Error(
+      `Ed25519 signing key is configured (${pinnedPubkeyHex.slice(0, 12)}...), but no installer/src-tauri crate was found to compile a publisher-pinned runtime. Either provide installer/src-tauri, set TCI_RUNTIME_PATH to a runtime compiled with TCI_TRUSTED_PUBKEY_HEX=${pinnedPubkeyHex}, or pass --allow-unpinned.`
+    );
   }
 
   throw new Error(

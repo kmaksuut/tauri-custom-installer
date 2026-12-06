@@ -14,20 +14,23 @@ Only the latest minor release (`0.3.x` / `master`) receives active security patc
 - Untrusted IPC payloads originating from WebView JavaScript cannot alter target registry keys, executable launch targets (`launch_installed_app`), process termination scopes (`kill_running`), or hook actions.
 
 ### 2. Native OS Integration (Runtime) & Safe CLI Execution (`TCI-12`)
-- Windows Desktop/Start Menu shortcuts (`IShellLinkW`), native folder pickers (`IFileOpenDialog`), UAC relaunch (`ShellExecuteW("runas")`), and certificate store installation (`CertOpenStore` / `CertAddEncodedCertificateToStore`) execute directly through native Win32 COM, Shell, and CryptoAPI bindings.
-- `packages/core` never spawns `powershell.exe`, `cmd.exe`, `wscript.exe`, or `certutil.exe` to execute installation steps.
+- Windows Desktop/Start Menu shortcuts (`IShellLinkW`), native folder pickers (`IFileOpenDialog`), UAC relaunch (`ShellExecuteW("runas")`), external HTTP/HTTPS URL opening (`ShellExecuteW("open")` via `validate_external_url`), and certificate store installation (`CertOpenStore` / `CertAddEncodedCertificateToStore`) execute directly through native Win32 COM, Shell, and CryptoAPI bindings.
+- `packages/core` never spawns `powershell.exe`, `cmd.exe`, `wscript.exe`, `certutil.exe`, or `rundll32.exe` to execute installation steps.
 - CLI execution helpers (`packages/cli/src/utils/exec.ts`) resolve native `.exe` binaries directly with `shell: false`, use `cmd.exe` only for `.cmd`/`.bat` shims with metacharacter escaping, and automatically redact `/p <secret>` arguments before surfacing subprocess errors.
 
 ### 3. SFX V3 Ed25519 Signed Manifest & Integrity (`footer.rs` / `sfx.ts`)
 - Payload streams are checksummed with SHA-256 and verified before extraction via zero-copy bounded `SectionReader`.
 - Signed SFX V3 executables (`TCI_SFX_V3`) bind `runtime_sha256`, `ui_sha256`, `payload_sha256`, `manifest_sha256`, and strict contiguous non-overlapping section offsets/sizes under an Ed25519 publisher signature (`TCI_SFX_V3_SETUP`).
-- Compile-time key pinning via `TCI_TRUSTED_PUBKEY_HEX` causes `tci-runtime` to fail closed on unsigned V1/V2 packages or untrusted signers.
+- Compile-time key pinning via `TCI_TRUSTED_PUBKEY_HEX` (and `TCI_REQUIRE_PINNED_V3=1`) causes `tci-runtime` to fail closed on unsigned V1/V2 packages or untrusted signers. When `tci build` has an Ed25519 signing key configured, it automatically derives the public key and compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (failing closed unless `--allow-unpinned` is passed).
 - Stripped uninstaller generation (`write_stripped_uninstaller`) omits payload bytes while preserving V3 section armoring and the pre-signed `TCI_SFX_V3_UNINST` Ed25519 signature.
+- **Armoring vs. Encryption**: SHA-256 CTR armoring (`transform_armor_bytes` / `transform_armor_v3_bytes`) is an obfuscation/packaging layer rather than confidentiality encryption; never embed secrets, API keys, or private credentials inside installer UI bundles or manifests.
 
-### 4. Handle-Verified Filesystem, Archive Bomb & Reparse-Point Defenses (`safe_fs.rs` / `extractor.rs` / `uninstaller.rs`)
+### 4. Handle-Verified Filesystem, Cleanup Worker & Process Defenses (`safe_fs.rs` / `extractor.rs` / `uninstaller.rs` / `process.rs`)
 - Archive entries are normalized and checked with `sanitize_archive_entry_path` (rejects `..`, drive prefixes, null bytes, UNC paths, paths > 1024 chars, and Windows reserved device names).
 - Streaming decompression enforces hard limits: `MAX_SINGLE_FILE_BYTES` (4 GB), `MAX_TOTAL_EXTRACTED_BYTES` (16 GB), and `MAX_FILE_COUNT` (50,000 files).
-- `safe_fs.rs` validates ancestor directories and opens handles with `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW` containment checks and `SetFileInformationByHandle(FileDispositionInfo)` deletion to prevent NTFS junction and TOCTOU escapes during uninstallation, upgrade cleanup, and hook execution.
+- `safe_fs.rs` enforces handle-verified containment across directory creation (`safe_create_dir_all`), file creation/reading (`safe_create_file`, `safe_open_read`), executable launch locking (`lock_verified_executable` holding `FILE_SHARE_READ` without write/delete share), and deletion (`safe_remove_file`, `safe_remove_empty_dir` via `SetFileInformationByHandle(FileDispositionInfo)`).
+- Elevated cleanup workers (`spawn_cleanup_worker`) are written inside restricted-DACL directories (`create_restricted_directory` under `%ProgramData%\tci-cleanup` when elevated) with exclusive creation and `lock_verified_executable` protection before `CreateProcessW`.
+- `process.rs` retains verified process handles (`PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE`) and re-verifies image paths + `GetProcessTimes` creation timestamps before `TerminateProcess` to prevent PID-reuse termination races.
 - `uninstaller.rs` (`resolve_authoritative_uninstall_dir`) enforces `.tci/manifest.json` + `app_id` + executable ownership verification (`verify_dir_ownership`) and fails closed (`UNVERIFIED_TARGET`) when ownership cannot be proven.
 
 ### 5. Full-Lifecycle Transaction Journal & Scope-Aware Registry (`transaction.rs` / `registry.rs`)
