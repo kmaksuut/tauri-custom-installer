@@ -13,11 +13,11 @@ categories = ["development-tools::build-utils", "os::windows-apis"]
 tauri = { version = "2", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 tar = "0.4"
 zstd = { version = "0.13", default-features = false }
 sha2 = "0.10"
-ed25519-dalek = { version = "2.1", default-features = false, features = ["fast", "std"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
 dirs = "6.0"
 
 [target.'cfg(windows)'.dependencies]

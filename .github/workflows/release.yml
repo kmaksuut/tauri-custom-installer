@@ -28,9 +28,9 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       is_dry_run: ${{ steps.dry.outputs.is_dry_run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -105,9 +105,9 @@ jobs:
     needs: verify-release
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -125,42 +125,42 @@ jobs:
         run: cargo build --release --package tci-runtime
 
       - name: Build Packages & Bundle Prebuilt Runtime
+        shell: pwsh
         run: |
           bun install
           npm run build
-          npm --prefix packages/client pack
-          npm --prefix packages/cli pack
-          npm pack
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $dest = (Resolve-Path release-assets).Path
+          Push-Location packages/client; try { npm pack --pack-destination $dest } finally { Pop-Location }
+          Push-Location packages/cli; try { npm pack --pack-destination $dest } finally { Pop-Location }
+          npm pack --pack-destination $dest
 
       - name: Prepare Release Artifacts & Checksums
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Copy-Item target/release/tci-runtime.exe release-assets/tci-runtime-x64.exe
-          Copy-Item packages/client/*.tgz release-assets/
-          Copy-Item packages/cli/*.tgz release-assets/
-          Copy-Item *.tgz release-assets/
+          Remove-Item release-assets/SHA256SUMS.txt -ErrorAction SilentlyContinue
           Get-ChildItem release-assets/* | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)" | Out-File -Append -Encoding utf8 release-assets/SHA256SUMS.txt
           }
 
       - name: Upload Prebuilt Runtime for npm Packaging
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: prebuilt-runtime-win-x64
           path: target/release/tci-runtime.exe
 
       - name: Upload Release Artifacts Preview (Dry-Run)
         if: needs.verify-release.outputs.is_dry_run == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-assets-preview
           path: release-assets/*
 
       - name: Create GitHub Release
         if: needs.verify-release.outputs.is_dry_run != 'true' && startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
           generate_release_notes: true
@@ -172,25 +172,26 @@ jobs:
     needs: [verify-release, github-release]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
+      - uses: oven-sh/setup-bun@v2
+
       - name: Download Prebuilt Runtime Binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: prebuilt-runtime-win-x64
           path: target/release
 
       - name: Install Dependencies & Build TS Packages
         run: |
-          npm ci --ignore-scripts || npm install --ignore-scripts
-          npm --prefix packages/client install --ignore-scripts
-          npm --prefix packages/cli install --ignore-scripts
+          bun install
           npm run build
+          npm install -g npm@latest
 
       - name: Publish @tauri-custom-installer/client, @tauri-custom-installer/cli & tauri-custom-installer
         env:
@@ -199,12 +200,16 @@ jobs:
           VERSION="${{ needs.verify-release.outputs.version }}"
           DRY_RUN="${{ needs.verify-release.outputs.is_dry_run }}"
 
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "${NPM_CONFIG_USERCONFIG}" ]; then
+            sed -i '/_authToken/d' "${NPM_CONFIG_USERCONFIG}"
+          fi
+
           publish_pkg() {
             local dir="$1"
             local name="$2"
             if [ "$DRY_RUN" = "true" ]; then
               echo ">>> [dry-run] npm publish --dry-run --access public ($name@$VERSION)"
-              npm --prefix "$dir" publish --dry-run --access public
+              (cd "$dir" && npm publish --dry-run --access public)
               return 0
             fi
             if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
@@ -212,9 +217,9 @@ jobs:
               return 0
             fi
             if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-              npm --prefix "$dir" publish --access public
+              (cd "$dir" && npm publish --access public)
             else
-              npm --prefix "$dir" publish --provenance --access public
+              (cd "$dir" && npm publish --provenance --access public)
             fi
           }
 

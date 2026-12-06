@@ -589,7 +589,10 @@ where
             continue;
         }
 
-        let raw_name = file.name().to_string();
+        let raw_name = file
+            .name()
+            .map_err(|e| format!("Invalid ZIP entry name at index {}: {}", i, e))?
+            .to_string();
         let rel_path = match sanitize_archive_entry_path(&raw_name) {
             Some(p) => p,
             None => continue,

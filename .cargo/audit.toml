@@ -1,0 +1,6 @@
+[advisories]
+ignore = [
+    # Linux-only GTK transitive dependency pulled into Cargo.lock by Tauri v2;
+    # never compiled or linked on Windows installer targets.
+    "RUSTSEC-2024-0429",
+]
