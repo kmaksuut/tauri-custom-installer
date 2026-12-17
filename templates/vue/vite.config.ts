@@ -7,5 +7,8 @@ export default defineConfig({
   server: {
     port: 1424,
     strictPort: true,
+    watch: {
+      ignored: ['**/src-tauri/**', '**/.tci/**', '**/.payload_staging/**'],
+    },
   },
 });
