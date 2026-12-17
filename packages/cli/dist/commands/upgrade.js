@@ -88,10 +88,17 @@ async function runUpgrade(options = {}) {
         return;
     }
     if (options.resetUi) {
-        if (node_fs_1.default.existsSync(node_path_1.default.join(targetDir, 'src'))) {
-            node_fs_1.default.rmSync(node_path_1.default.join(targetDir, 'src'), { recursive: true, force: true });
-        }
-        for (const rel of ['index.html', 'package.json', 'vite.config.ts', 'tsconfig.json', 'src']) {
+        (0, init_1.cleanStaleTemplateFrontend)(targetDir);
+        for (const rel of [
+            'index.html',
+            'package.json',
+            'vite.config.ts',
+            'tsconfig.json',
+            'tsconfig.node.json',
+            'postcss.config.js',
+            'tailwind.config.js',
+            'src',
+        ]) {
             const srcPath = node_path_1.default.join(templateDir, rel);
             const destPath = node_path_1.default.join(targetDir, rel);
             if (!node_fs_1.default.existsSync(srcPath))

@@ -835,4 +835,31 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(patchedCargo).toContain('[features]\ndefault = ["custom-protocol"]');
     expect(ensureCargoCustomProtocolFeature(instDir)).toBe(false);
   });
+
+  it('removes stale postcss/tailwind configs and old src files when switching templates with init --force', () => {
+    const cliRoot = path.resolve(__dirname, '..');
+    const cliBin = path.join(cliRoot, 'bin', 'tci.js');
+    const projectDir = makeTempDir('tci-cli-switch-tpl-');
+    fs.writeFileSync(
+      path.join(projectDir, 'package.json'),
+      JSON.stringify({ name: 'switch-test', version: '0.1.0' }, null, 2)
+    );
+
+    execFileSync('node', [cliBin, 'init', '--template', 'react', '--yes', '--no-keygen'], {
+      cwd: projectDir,
+      encoding: 'utf8',
+    });
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'postcss.config.js'))).toBe(true);
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'tailwind.config.js'))).toBe(true);
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'App.tsx'))).toBe(true);
+
+    execFileSync('node', [cliBin, 'init', '--template', 'svelte', '--force', '--yes', '--no-keygen'], {
+      cwd: projectDir,
+      encoding: 'utf8',
+    });
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'postcss.config.js'))).toBe(false);
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'tailwind.config.js'))).toBe(false);
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'App.tsx'))).toBe(false);
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'App.svelte'))).toBe(true);
+  });
 });

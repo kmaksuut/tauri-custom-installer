@@ -18,5 +18,11 @@ export declare function resolveTemplateDir(cwd: string, template: string): strin
 export declare function ensureRootPackageScripts(cwd: string): boolean;
 export declare function writeInstallerAgentsMd(targetDir: string, templateName: string): void;
 export declare function syncInstallerMetadataAndSdk(cwd: string, targetDir: string, appConfig: AppConfig, syncIcons?: boolean): void;
+/**
+ * Removes template-specific frontend source & build tool configs (such as PostCSS/Tailwind
+ * and Vite pre-bundle caches) before overwriting an existing `./installer` workspace,
+ * preventing framework mismatches when switching templates with `--force` or `--reset-ui`.
+ */
+export declare function cleanStaleTemplateFrontend(targetDir: string): void;
 export declare function runInit(options: InitOptions): Promise<void>;
 export declare function copyDirSync(src: string, dest: string, includeDist?: boolean): void;

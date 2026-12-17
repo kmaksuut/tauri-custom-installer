@@ -12,6 +12,7 @@ exports.resolveTemplateDir = resolveTemplateDir;
 exports.ensureRootPackageScripts = ensureRootPackageScripts;
 exports.writeInstallerAgentsMd = writeInstallerAgentsMd;
 exports.syncInstallerMetadataAndSdk = syncInstallerMetadataAndSdk;
+exports.cleanStaleTemplateFrontend = cleanStaleTemplateFrontend;
 exports.runInit = runInit;
 exports.copyDirSync = copyDirSync;
 const node_fs_1 = __importDefault(require("node:fs"));
@@ -353,6 +354,34 @@ function syncInstallerMetadataAndSdk(cwd, targetDir, appConfig, syncIcons = true
         }
     }
 }
+/**
+ * Removes template-specific frontend source & build tool configs (such as PostCSS/Tailwind
+ * and Vite pre-bundle caches) before overwriting an existing `./installer` workspace,
+ * preventing framework mismatches when switching templates with `--force` or `--reset-ui`.
+ */
+function cleanStaleTemplateFrontend(targetDir) {
+    for (const rel of [
+        'src',
+        '.vite',
+        node_path_1.default.join('node_modules', '.vite'),
+        'postcss.config.js',
+        'postcss.config.cjs',
+        'postcss.config.mjs',
+        'postcss.config.ts',
+        'tailwind.config.js',
+        'tailwind.config.cjs',
+        'tailwind.config.mjs',
+        'tailwind.config.ts',
+        'svelte.config.js',
+        'svelte.config.mjs',
+        'tsconfig.node.json',
+    ]) {
+        const p = node_path_1.default.join(targetDir, rel);
+        if (node_fs_1.default.existsSync(p)) {
+            node_fs_1.default.rmSync(p, { recursive: true, force: true });
+        }
+    }
+}
 async function runInit(options) {
     const cwd = process.cwd();
     const pm = (0, config_1.detectPackageManager)(cwd);
@@ -400,8 +429,8 @@ async function runInit(options) {
         console.error(picocolors_1.default.gray(`Available templates: ${exports.AVAILABLE_TEMPLATES.join(', ')}`));
         process.exit(1);
     }
-    if (options.force && node_fs_1.default.existsSync(node_path_1.default.join(targetDir, 'src'))) {
-        node_fs_1.default.rmSync(node_path_1.default.join(targetDir, 'src'), { recursive: true, force: true });
+    if (options.force && node_fs_1.default.existsSync(targetDir)) {
+        cleanStaleTemplateFrontend(targetDir);
     }
     copyDirSync(templateDir, targetDir);
     // Write root tci.config.json (single source of truth)

@@ -8,6 +8,7 @@ import {
 } from '../utils/config';
 import {
   AVAILABLE_TEMPLATES,
+  cleanStaleTemplateFrontend,
   copyDirSync,
   ensureProjectGitignore,
   ensureRootPackageScripts,
@@ -107,10 +108,17 @@ export async function runUpgrade(options: UpgradeOptions = {}): Promise<void> {
   }
 
   if (options.resetUi) {
-    if (fs.existsSync(path.join(targetDir, 'src'))) {
-      fs.rmSync(path.join(targetDir, 'src'), { recursive: true, force: true });
-    }
-    for (const rel of ['index.html', 'package.json', 'vite.config.ts', 'tsconfig.json', 'src']) {
+    cleanStaleTemplateFrontend(targetDir);
+    for (const rel of [
+      'index.html',
+      'package.json',
+      'vite.config.ts',
+      'tsconfig.json',
+      'tsconfig.node.json',
+      'postcss.config.js',
+      'tailwind.config.js',
+      'src',
+    ]) {
       const srcPath = path.join(templateDir, rel);
       const destPath = path.join(targetDir, rel);
       if (!fs.existsSync(srcPath)) continue;

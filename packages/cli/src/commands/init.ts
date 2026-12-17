@@ -392,6 +392,35 @@ export function syncInstallerMetadataAndSdk(
   }
 }
 
+/**
+ * Removes template-specific frontend source & build tool configs (such as PostCSS/Tailwind
+ * and Vite pre-bundle caches) before overwriting an existing `./installer` workspace,
+ * preventing framework mismatches when switching templates with `--force` or `--reset-ui`.
+ */
+export function cleanStaleTemplateFrontend(targetDir: string): void {
+  for (const rel of [
+    'src',
+    '.vite',
+    path.join('node_modules', '.vite'),
+    'postcss.config.js',
+    'postcss.config.cjs',
+    'postcss.config.mjs',
+    'postcss.config.ts',
+    'tailwind.config.js',
+    'tailwind.config.cjs',
+    'tailwind.config.mjs',
+    'tailwind.config.ts',
+    'svelte.config.js',
+    'svelte.config.mjs',
+    'tsconfig.node.json',
+  ]) {
+    const p = path.join(targetDir, rel);
+    if (fs.existsSync(p)) {
+      fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
+}
+
 export async function runInit(options: InitOptions): Promise<void> {
   const cwd = process.cwd();
   const pm = detectPackageManager(cwd);
@@ -456,8 +485,8 @@ export async function runInit(options: InitOptions): Promise<void> {
     process.exit(1);
   }
 
-  if (options.force && fs.existsSync(path.join(targetDir, 'src'))) {
-    fs.rmSync(path.join(targetDir, 'src'), { recursive: true, force: true });
+  if (options.force && fs.existsSync(targetDir)) {
+    cleanStaleTemplateFrontend(targetDir);
   }
 
   copyDirSync(templateDir, targetDir);
