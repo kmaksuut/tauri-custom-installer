@@ -313,13 +313,11 @@ async function handleFinish() {
 
 <style scoped>
 .window {
-  width: 100vw;
-  height: 100vh;
-  max-width: 680px;
-  max-height: 450px;
-  background: #0f172a;
+  width: 100%;
+  height: 100%;
+  background: #0b1120;
   border: 1px solid #334155;
-  border-radius: 16px;
+  border-radius: 18px;
   color: #f8fafc;
   display: flex;
   flex-direction: column;
@@ -328,7 +326,7 @@ async function handleFinish() {
 }
 .titlebar {
   height: 40px;
-  background: rgba(15, 23, 42, 0.9);
+  background: #0f172a;
   border-bottom: 1px solid #1e293b;
   display: flex;
   align-items: center;

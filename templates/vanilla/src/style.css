@@ -4,20 +4,29 @@
   padding: 0;
 }
 
+html,
 body.installer-body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  width: 100%;
+  height: 100%;
   background-color: transparent;
-  color: #f1f5f9;
-  user-select: none;
+  margin: 0;
+  padding: 0;
   overflow: hidden;
 }
 
+body.installer-body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  color: #f1f5f9;
+  user-select: none;
+  padding: 6px;
+}
+
 .window-card {
-  width: 680px;
-  height: 450px;
-  background-color: #0f172a;
+  width: 100%;
+  height: 100%;
+  background-color: #0b1120;
   border: 1px solid #334155;
-  border-radius: 16px;
+  border-radius: 18px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -26,7 +35,7 @@ body.installer-body {
 
 .titlebar {
   height: 40px;
-  background-color: rgba(15, 23, 42, 0.9);
+  background-color: #0f172a;
   border-bottom: 1px solid #1e293b;
   display: flex;
   align-items: center;

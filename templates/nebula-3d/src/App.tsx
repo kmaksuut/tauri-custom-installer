@@ -91,8 +91,9 @@ export function App() {
               : 'READY';
 
   return (
-    <div className="relative w-screen h-screen max-w-[680px] max-h-[450px] bg-[#040711] border border-cyan-400/25 rounded-2xl overflow-hidden flex flex-col font-sans select-none text-slate-100">
-      {/* Real-time Shader & Crystal WebGL Scene */}
+    <div className="w-screen h-screen max-w-[680px] max-h-[450px] bg-transparent p-[6px]">
+      <div className="relative w-full h-full bg-[#040711] border border-cyan-400/30 rounded-[18px] overflow-hidden flex flex-col font-sans select-none text-slate-100">
+        {/* Real-time Shader & Crystal WebGL Scene */}
       <ThreeCanvas
         stage={activeStage}
         percent={progress.percent}
@@ -270,6 +271,7 @@ export function App() {
             )}
           </div>
         </div>
+      </div>
       </div>
     </div>
   );
