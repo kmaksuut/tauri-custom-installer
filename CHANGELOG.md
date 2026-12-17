@@ -5,6 +5,18 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-17
+
+### Changed
+- **Revamped `react` Template (`ElectricBorder` + Spotlight UI)**: Redesigned `templates/react` with ReactBits-inspired zero-dependency primitives (`ElectricBorder`, `SpotlightCard`, `AuroraBackground`, `ShinyText`, `ClickSpark`, and vertical `StepIndicator`), interactive scope switching (`perUser` / `perMachine`), disk capacity bar, live deployment telemetry, and one-click `ELEVATION_REQUIRED` UAC relaunch.
+- **Renamed & Overhauled `futuristic-3d` -> `nebula-3d` Template**: Replaced `futuristic-3d` with `nebula-3d` (keeping `futuristic-3d`, `3d`, `gaming`, `three`, `nebula`, and `spatial` aliases in `tci init`) featuring an asymmetric obsidian spatial console alongside a custom GLSL volumetric plasma core, iridescent crystal shell, 3D installation progress halo, 1,200 spiral nebula particles, pointer drag-to-orbit + click shockwave physics, and Web Audio SFX.
+- **GitHub Wiki & Documentation**: Published complete English beginner-friendly documentation to the GitHub Wiki (`Home`, `Data Flow & Sources`, `Components & Buttons Guide`, `Templates Showcase & Customization`, `SDK, API & Store Reference`, `Configuration, Signing & Build`).
+
+### Security
+- **Archive Trailing Dot/Space, Case-Collision & Ratio Bomb Guards**: Hardened `sanitize_archive_entry_path` against trailing dots/spaces (e.g. `.tci./manifest.json`) and ASCII control chars; added duplicate/case-insensitive path collision rejection in both TAR+Zstd and ZIP extractors (`seen_files_lower`) plus `check_compression_ratio` (`MAX_COMPRESSION_RATIO = 1000` for entries >= 1 MB).
+- **Handle-Verified Rollback & Explicit Incomplete-Rollback Reporting**: Replaced raw rollback filesystem operations with `safe_open_read`, `safe_create_file`, and `safe_remove_dir_tree`, moved elevated `InstallTransaction` fallback backups to restricted-DACL `%ProgramData%\tci-tx-backup`, and surfaced partial rollback errors through `RollbackReport` / `ROLLBACK_INCOMPLETE`.
+- **CSP, IPC Bounds, Release SBOM & Threat Model Docs**: Added `frame-src 'none'; form-action 'none';` to runtime/template CSPs, enforced payload bounds in `validate_install_options_bounds`, added CycloneDX 1.5 SBOM generation + SLSA attestation to `release.yml`, updated `serde_json` (`>= 1.0.156` / `RUSTSEC-2026-0659`), and expanded `SECURITY.md` with installer/uninstaller threat models and key rotation/revocation policies.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added
