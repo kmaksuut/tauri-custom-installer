@@ -1,8 +1,8 @@
 # Tauri Custom Installer (tci)
 
-> Build modern, web-powered Windows Self-Extracting (SFX V3) installers for Tauri v2 applications using React, Svelte 5, Vue 3, Three.js, or Vanilla TypeScript—without NSIS, Inno Setup, or WebView bootstrapper bloat.
+> Build modern, web-powered Windows Self-Extracting (SFX V3 Ed25519 & V4 Hybrid Post-Quantum Ed25519 + FIPS 204 ML-DSA-65) installers for Tauri v2 applications using React, Svelte 5, Vue 3, Three.js, or Vanilla TypeScript—without NSIS, Inno Setup, or WebView bootstrapper bloat.
 
-Tauri Custom Installer (`v0.3.3+`, MIT License) separates untrusted WebView UI presentation from a security-hardened native Rust core (`packages/core`), delivering single-file `-Setup.exe` binaries with Ed25519-signed manifests & compile-time runtime key pinning (SFX V3), O(1) streaming `.tar.zst`/`.zip` extraction, handle-verified filesystem & process safety, full transactional rollback, native Win32 COM/Shell/CryptoAPI OS integration, and safe uninstallation.
+Tauri Custom Installer (`v0.4.0+`, MIT License) separates untrusted WebView UI presentation from a security-hardened native Rust core (`packages/core`), delivering single-file `-Setup.exe` binaries with mandatory Ed25519 signing or opt-in Hybrid Ed25519 + FIPS 204 ML-DSA-65 post-quantum signing (`TCI_SFX_V4`), compile-time 97-byte `TCI_RUNTIME_PIN_RECORD` V2 runtime pinning, O(1) streaming `.tar.zst`/`.zip` extraction, handle-verified filesystem & process safety, unified LIFO transactional rollback, native Win32 COM/Shell/CryptoAPI/DWM OS integration, and safe uninstallation.
 
 ## Quick Start (Bun & npm)
 
@@ -21,10 +21,10 @@ bunx tci dev
 # 3b. Preview real native Windows window in safe dry-run sandbox (TCI_DRY_RUN=1 -> HKCU\Software\tci-sandbox)
 bunx tci dev --tauri
 
-# 4. (Recommended) Generate Ed25519 publisher signing keypair for SFX V3 auto-pinning
-bunx tci cert keygen
+# 4. Generate publisher signing keypair (mandatory for release builds; use --hybrid for V4 PQ)
+bunx tci cert keygen [--hybrid]
 
-# 5. Build standalone Windows Setup.exe and verify its SFX V3 signature
+# 5. Build standalone Windows Setup.exe and verify its SFX V3/V4 signature & runtime pin
 bunx tci build
 bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ```
@@ -33,18 +33,18 @@ bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 
 ## Published Packages & Crates
 
-- `@tauri-custom-installer/cli` (published on npmjs.com via OIDC Trusted Publishing, bins `tci` and `tauri-custom-installer` via `bin/tci.js`): CLI toolkit (`init`, `dev`, `build`, `cert`, `upgrade`, `clean`, `winget`, `check`)
+- `@tauri-custom-installer/cli` (Node `>= 20.19.0`, published on npmjs.com via OIDC Trusted Publishing, bins `tci` and `tauri-custom-installer` via `bin/tci.js`): CLI toolkit (`init`, `dev`, `build`, `cert`, `upgrade`, `clean`, `winget`, `check`) with pure-Node streaming ZIP creation and `@noble/post-quantum` ML-DSA-65 support
 - `@tauri-custom-installer/client` (published on npmjs.com via OIDC Trusted Publishing, ESM): Framework-agnostic SDK (`InstallerApi`, `createInstallerStore`, `MockInstallerDriver`, 11-locale i18n/RTL, plus `/react`, `/svelte`, `/vue`, `/solid` adapters)
-- `tauri-custom-installer-core` (`packages/core`): Rust core crate (`build.rs`, `footer`, `safe_fs`, `extractor`, `transaction`, `uninstaller`, `registry`, `certs`, `shortcuts`, `process`, `disk`, `commands`, `lib`)
+- `tauri-custom-installer-core` (`packages/core`): Rust core crate (`build.rs`, `footer`, `safe_fs`, `extractor`, `transaction`, `uninstaller`, `registry`, `certs`, `shortcuts`, `window`, `process`, `disk`, `commands`, `lib`, plus `fuzz/` `cargo-fuzz` targets)
 - `tci-runtime` (`packages/runtime`): Minimal prebuilt Tauri v2 SFX stub executable
 
 ## Documentation
 
 - [README](./README.md): Mental model, Bun/npm setup, `tci dev --tauri`, certificates, code signing, and `tci.config.json` schema
-- [Architecture Deep-Dive](./docs/ARCHITECTURE.md): SFX V3 binary layout, Ed25519 signatures, `safe_fs`, and security trust boundaries
+- [Architecture Deep-Dive](./docs/ARCHITECTURE.md): SFX V3/V4 Hybrid binary layout, Ed25519 + ML-DSA-65 signatures, `safe_fs`, and trust boundaries
 - [Integration Guide](./docs/INTEGRATION_GUIDE.md): Step-by-step Tauri v2 setup, sandbox testing, updater `.sig`, and certificate enrollment
-- [Security Policy](./SECURITY.md): Supported versions (`>= 0.3.3`), `TCI-01`–`TCI-07` advisories, architectural defenses, and audit commands
-- [CI/CD Guide](./docs/CI_CD.md): GitHub Actions release, SFX V3 + Authenticode signing, and npm OIDC Trusted Publishing
+- [Security Policy](./SECURITY.md): Supported versions (`>= 0.4.0`), `TCI-01`–`TCI-07` & `v0.4.0` advisories, architectural defenses, and audit commands
+- [CI/CD Guide](./docs/CI_CD.md): SHA-pinned GitHub Actions release, SFX V3/V4 + Authenticode signing, SLSA provenance, and npm OIDC Trusted Publishing
 - [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md): Add/Remove Programs, `App Paths`, file associations, URL schemes, snapshots, and AUMID shortcuts
 - [Changelog](./CHANGELOG.md): Full release history
 - [License](./LICENSE): MIT License
@@ -60,9 +60,9 @@ bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 
 ## Security Invariants
 
-- **SFX V3 Ed25519 Verification & Auto-Pinning**: Signed 360-byte footer (`TCI_SFX_V3`) verified fail-closed before reading UI or metadata; `tci build` automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (validated by `packages/core/build.rs`) unless `--allow-unpinned` is explicitly passed. SHA-256 CTR armoring is obfuscation, not confidentiality encryption.
-- **Release Fail-Closed**: Release builds disable external/env/cwd manifest and payload fallbacks and reject untrusted IPC paths on `launch_installed_app` and `kill_running`.
-- **Zero OS Shell-Outs**: Runtime uses Win32 COM (`IShellLinkW`, `IFileOpenDialog`), `ShellExecuteW` (`runas` & validated `http://`/`https://` URLs), and CryptoAPI (`CertOpenStore`); never spawns `powershell`, `cmd.exe`, `wscript`, `cscript`, `certutil`, or `rundll32`.
-- **Handle-Verified Filesystem, Cleanup Worker & Process Safety**: `safe_fs` enforces handle-relative containment (`safe_create_dir_all`, `safe_create_file`, `safe_open_read`, `lock_verified_executable`, `create_restricted_directory`, `safe_remove_file`); elevated cleanup workers run from `%ProgramData%\tci-cleanup` with restricted DACL; `process.rs` retains process handles and re-verifies image paths + `GetProcessTimes` before `TerminateProcess`.
-- **Full Installation Transaction**: `InstallTransaction` rolls back certificates, registry snapshots, shortcuts, auxiliary files, and extracted payload files on any post-extraction failure.
-- **Mandatory Certificate Pinning & Strict CSP**: Certificate store enrollment requires a 64-char SHA-256 thumbprint (`MISSING_THUMBPRINT` if omitted) and `allowRootCa: true` for `Root`; release CSP blocks `script-src 'unsafe-inline'` and externalizes runtime guards into `tci-guard.js`.
+- **Mandatory Release Signing, SFX V3/V4 Hybrid PQ & Downgrade Protection**: Unsigned V1/V2 packages are unconditionally rejected (`enforce_footer_policy`); release builds fail closed without `TCI_TRUSTED_PUBKEY_HEX` (`build.rs`), verify `TCI_RUNTIME_PATH` pin records, and enforce strict **AND** Ed25519 + FIPS 204 ML-DSA-65 verification on `TCI_SFX_V4` when hybrid keys (`tci cert keygen --hybrid`, `TCI_TRUSTED_PQ_PUBKEY_SHA256`, `TCI_REQUIRE_HYBRID=1`) are configured. SHA-256 CTR armoring is obfuscation, not confidentiality encryption.
+- **Release Fail-Closed & Zero Production Unwraps**: Release builds enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`, gate `TCI_DRY_RUN=1` behind `#[cfg(debug_assertions)]`, disable external/env/cwd manifest and payload fallbacks, and reject untrusted IPC paths.
+- **Zero OS Shell-Outs**: Runtime uses Win32 COM (`IShellLinkW`, `IFileOpenDialog`), DWM (`DwmSetWindowAttribute`), `ShellExecuteW` (`runas` & validated `http://`/`https://` URLs), and CryptoAPI (`CertOpenStore`); never spawns `powershell`, `cmd.exe`, `wscript`, `cscript`, `certutil`, or `rundll32`.
+- **Handle-Verified Filesystem, Cleanup Worker & Process Safety**: `safe_fs` enforces handle-relative containment; `sanitize_archive_entry_path` blocks traversal, `.tci-backup`, `.tci-tx-backup`, and `.tci/*` metadata (allowing only `.tci/certs/<file>`); elevated cleanup workers run from `%ProgramData%\tci-cleanup` with restricted DACL; `process.rs` (`close_running_app_processes_strict`) retains process handles and re-verifies image paths + `GetProcessTimes` before `TerminateProcess`.
+- **Unified LIFO Transaction**: `InstallTransaction` rolls back pre/post hooks, overwritten-file backups, certificates, registry snapshots, shortcuts, and extracted payload files on error or drop.
+- **Mandatory Certificate Pinning, Vendor Hooks & Minimal CSP/Capabilities**: Certificate store enrollment requires a 64-char SHA-256 thumbprint (`MISSING_THUMBPRINT`) and `allowRootCa: true` for `Root`; registry hooks enforce vendor-namespace `is_allowed_hook_registry_key`; CSP blocks `script-src 'unsafe-inline'` and `'wasm-unsafe-eval'`; capabilities omit `core:default`.

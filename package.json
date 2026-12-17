@@ -1,6 +1,6 @@
 {
   "name": "tauri-custom-installer",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Tauri Custom Installer with Tauri v2 — Build modern, web-based (React, Svelte, Vue, Solid, Vanilla) custom installers for Tauri v2 using Tauri v2 itself",
   "publishConfig": {
     "access": "public"
@@ -50,12 +50,8 @@
   },
   "files": [
     "LICENSE",
-    "AGENTS.md",
-    "CLAUDE.md",
     "CHANGELOG.md",
     "SECURITY.md",
-    "llms.txt",
-    "llms-full.txt",
     "packages/cli/bin",
     "packages/cli/dist",
     "packages/client/dist",
@@ -92,7 +88,7 @@
     "orchestrate:verify": "node scripts/orchestrate.mjs verify"
   },
   "dependencies": {
-    "archiver": "^7.0.1",
+    "@noble/post-quantum": "^0.8.0",
     "commander": "^13.1.0",
     "picocolors": "^1.1.1",
     "resedit": "^2.0.3"
@@ -104,7 +100,7 @@
     "cross-spawn": "^7.1.2"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "repository": {
     "type": "git",

@@ -4,7 +4,7 @@ Integrate `tauri-custom-installer` into any **Tauri v2** desktop repository in m
 
 ## 1. Prerequisites
 
-- **Bun** `>= 1.1` or **Node.js** `>= 18` (`20+` recommended)
+- **Bun** `>= 1.1` or **Node.js** `>= 20.19.0`
 - **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC Build Tools
 - **Tauri v2 CLI**: `@tauri-apps/cli` (`bun add -d @tauri-apps/cli` / `npm install -D @tauri-apps/cli`) or `cargo-tauri` (`cargo install tauri-cli`) — required for `tci dev --tauri` and compiling your main Tauri binary
 - **Optional (Authenticode signing)**: Windows SDK containing `signtool.exe`
@@ -40,7 +40,7 @@ This creates:
 - `./installer/` (customizable Vite UI app, `src/installer.config.json`, `src-tauri/` configured for your package manager, and `AGENTS.md`)
 - `./tci.config.json` (authoritative production installer configuration)
 - Root `package.json` scripts (`installer:dev`, `installer:build`, `installer:upgrade`, `installer:clean`)
-- Safe `.gitignore` entries (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `.tci/`, `installer/.payload_staging/`, `installer/src-tauri/payload/`)
+- Safe `.gitignore` entries (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `*.seed.hex`, `.tci/`, `installer/.payload_staging/`, `installer/src-tauri/payload/`)
 
 Then install the installer UI dependencies:
 
@@ -104,8 +104,8 @@ Edit `tci.config.json` to customize metadata, install scope, bundled certificate
 ### Configuration Tips
 - **`obfuscate`**: Defaults to `true` on release builds (`tci build`). Removes sourcemaps, strips comments, externalizes the strict-CSP guard (`tci-guard.js`), encodes JS strings, and enables SHA-256 CTR SFX armoring *(obfuscation, not confidentiality encryption — never store secrets in UI bundles or manifests)*.
 - **`certificates`**: Bundles `.cer` / `.crt` files into `.tci/certs/` and installs them natively via Win32 CryptoAPI (`Root`, `TrustedPublisher`, `CA`, or `My`). A 64-character `sha256Thumbprint` pin is **mandatory** in release builds (`MISSING_THUMBPRINT` otherwise), and `store: "Root"` requires `"allowRootCa": true`.
-- **SFX V3 Ed25519 Pinning**: Run `bunx tci cert keygen` to generate `./certs/tci-signing.key.pem` and `./certs/tci-signing.pub.hex`. When configured in `sign` or `TCI_SIGNING_PRIVATE_KEY`, `tci build` automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` and `TCI_REQUIRE_PINNED_V3=1` so the runtime fails closed against tampered or untrusted binaries (pass `--allow-unpinned` only to opt out).
-- **Certificate Helpers**: Run `bunx tci cert check` for `signtool.exe`, `bunx tci cert generate` for local self-signed `.cer` + `.key.pem` test certs, `bunx tci cert keygen` for SFX V3 Ed25519 keys, or `bunx tci cert verify <cert.cer | setup.exe>` to inspect SHA-256 thumbprints and SFX signatures.
+- **SFX V3 (Ed25519) & V4 Hybrid PQ (Ed25519 + ML-DSA-65) Pinning**: Run `bunx tci cert keygen` (or `--hybrid` for FIPS 204 ML-DSA-65) to generate signing keys in `./certs/`. Release builds require an Ed25519 key; `tci build` compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (plus `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` when hybrid is configured), and verifies `TCI_RUNTIME_PATH` before assembly. Unsigned V1/V2 packages and unpinned release runtimes are rejected.
+- **Certificate Helpers**: Run `bunx tci cert check` for `signtool.exe`, `bunx tci cert generate` for local self-signed `.cer` + `.key.pem` test certs, `bunx tci cert keygen [--hybrid]` for SFX V3/V4 keys, or `bunx tci cert verify <cert.cer | setup.exe>` to inspect SHA-256 thumbprints and SFX signatures.
 
 ## 4. Develop & Test Your Installer UI
 

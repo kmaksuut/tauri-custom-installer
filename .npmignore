@@ -22,3 +22,12 @@ certs/
 *.p12
 *.key
 *.key.pem
+*.seed.hex
+AGENTS.md
+CLAUDE.md
+llms.txt
+llms-full.txt
+.agents/
+.claude/
+.cursor/
+packages/core/fuzz/

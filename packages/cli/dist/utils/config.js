@@ -58,6 +58,9 @@ function detectAppConfig(cwd = process.cwd()) {
     let ed25519PrivateKeyPath;
     let ed25519PrivateKeyEnv;
     let ed25519PublicKeyHex;
+    let mlDsa65SeedPath;
+    let mlDsa65SeedEnv;
+    let mlDsa65PublicKeySha256;
     let certificates = [];
     let createUpdaterArtifacts = false;
     let installMode = 'perUser';
@@ -215,6 +218,15 @@ function detectAppConfig(cwd = process.cwd()) {
     if (userConfig.sign?.ed25519PublicKeyHex) {
         ed25519PublicKeyHex = userConfig.sign.ed25519PublicKeyHex;
     }
+    if (userConfig.sign?.mlDsa65SeedPath) {
+        mlDsa65SeedPath = userConfig.sign.mlDsa65SeedPath;
+    }
+    if (userConfig.sign?.mlDsa65SeedEnv) {
+        mlDsa65SeedEnv = userConfig.sign.mlDsa65SeedEnv;
+    }
+    if (userConfig.sign?.mlDsa65PublicKeySha256) {
+        mlDsa65PublicKeySha256 = userConfig.sign.mlDsa65PublicKeySha256;
+    }
     if (Array.isArray(userConfig.certificates)) {
         certificates = userConfig.certificates.filter((c) => Boolean(c && c.path));
     }
@@ -271,6 +283,9 @@ function detectAppConfig(cwd = process.cwd()) {
         ed25519PrivateKeyPath,
         ed25519PrivateKeyEnv,
         ed25519PublicKeyHex,
+        mlDsa65SeedPath,
+        mlDsa65SeedEnv,
+        mlDsa65PublicKeySha256,
         createUpdaterArtifacts,
         windowFrame: userConfig.ui?.window?.frame ?? false,
     };

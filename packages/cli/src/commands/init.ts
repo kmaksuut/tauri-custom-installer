@@ -105,7 +105,7 @@ export function getCliPackageVersion(): string {
   } catch {
     // ignore
   }
-  return '0.3.3';
+  return '0.4.0';
 }
 
 export function findDirUpwards(startDir: string, subPath: string): string | null {
@@ -150,6 +150,7 @@ export function ensureProjectGitignore(cwd: string): void {
     '*.p12',
     '*.key',
     '*.key.pem',
+    '*.seed.hex',
   ]) {
     if (!gi.includes(entry)) {
       additions.push(entry);

@@ -27,7 +27,7 @@ use crate::safe_fs::{
 use crate::shortcuts::{
     create_shortcut_with_aumid, get_desktop_dir, get_start_menu_dir, pick_folder_dialog,
 };
-use crate::transaction::InstallTransaction;
+use crate::transaction::{HookRegistryUndoEntry, InstallTransaction, RegistryValueBackup};
 use crate::uninstaller::{execute_uninstallation, verify_dir_ownership};
 
 static LAST_INSTALLED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -582,29 +582,6 @@ where
         let _ = close_running_app_processes_strict(&options.executable_name, &target_dir);
     }
 
-    // Run declarative pre-install hooks if configured
-    if let Some(ref m) = authoritative {
-        if let Some(ref hooks) = m.hooks {
-            let _ = run_declarative_hooks(&hooks.pre_install, &target_dir)?;
-        }
-    }
-
-    INSTALL_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
-
-    // 3. Stream & extract payload into a staged transaction (`TCI-04`)
-    let staged = match extract_from_best_source_staged(
-        &target_dir,
-        authoritative.as_ref().map(|m| m.uncompressed_size_bytes),
-        &mut on_progress,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(e);
-        }
-    };
-
-    let report = staged.report.clone();
     let url_schemes = authoritative
         .as_ref()
         .map(|m| m.url_schemes.clone())
@@ -619,8 +596,7 @@ where
         })
         .unwrap_or_default();
 
-    let mut tx = InstallTransaction::new(
-        staged,
+    let mut tx = InstallTransaction::begin(
         target_dir.clone(),
         options.app_id.clone(),
         options.app_name.clone(),
@@ -630,15 +606,53 @@ where
         file_associations.clone(),
     );
 
-    // 4. Write stripped `uninstall.exe` (fatal if writing fails)
-    if let Ok(current_exe) = std::env::current_exe() {
-        let uninstaller_dest = target_dir.join("uninstall.exe");
-        if let Err(e) = write_stripped_uninstaller(&current_exe, &uninstaller_dest) {
+    let mut installed_certs: Vec<InstalledCertificateEntry> = Vec::new();
+
+    // Run declarative pre-install hooks inside the transaction so failures or later errors roll them back
+    if let Some(ref m) = authoritative {
+        if let Some(ref hooks) = m.hooks {
+            match run_declarative_hooks_in_tx(&hooks.pre_install, &target_dir, &mut tx) {
+                Ok(pre_report) => {
+                    installed_certs.extend(pre_report.installed_certificates);
+                }
+                Err(e) => {
+                    tx.rollback();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    INSTALL_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // 3. Stream & extract payload into a staged transaction (`TCI-04`)
+    let staged = match extract_from_best_source_staged(
+        &target_dir,
+        authoritative.as_ref().map(|m| m.uncompressed_size_bytes),
+        &mut on_progress,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
             tx.rollback();
             INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(e);
         }
-        tx.created_extra_files.push(uninstaller_dest);
+    };
+
+    let report = staged.report.clone();
+    tx.attach_staged_extraction(staged);
+
+    // 4. Write stripped `uninstall.exe` (fatal if writing fails)
+    if let Ok(current_exe) = std::env::current_exe() {
+        let uninstaller_dest = target_dir.join("uninstall.exe");
+        if let Err(e) = tx
+            .backup_or_track_file(&uninstaller_dest)
+            .and_then(|_| write_stripped_uninstaller(&current_exe, &uninstaller_dest))
+        {
+            tx.rollback();
+            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+            return Err(e);
+        }
     }
 
     // 5. Save onboarding data atomically if provided
@@ -649,14 +663,24 @@ where
             INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(e);
         }
-        if let Ok(json) = serde_json::to_vec_pretty(onboarding) {
-            let onboarding_path = tci_dir.join("onboarding.json");
-            if let Err(e) = atomic_write_file(&onboarding_path, &json) {
+        match safe_create_dir_all(&target_dir, &tci_dir) {
+            Ok(created_dirs) => tx.track_created_dirs(created_dirs),
+            Err(e) => {
                 tx.rollback();
                 INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
                 return Err(e);
             }
-            tx.created_extra_files.push(onboarding_path);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(onboarding) {
+            let onboarding_path = tci_dir.join("onboarding.json");
+            if let Err(e) = tx
+                .backup_or_track_file(&onboarding_path)
+                .and_then(|_| atomic_write_file(&onboarding_path, &json))
+            {
+                tx.rollback();
+                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(e);
+            }
         }
     }
 
@@ -682,20 +706,21 @@ where
     if options.create_desktop_shortcut {
         if let Some(desktop) = get_desktop_dir() {
             let lnk_path = desktop.join(format!("{}.lnk", options.app_name));
-            if let Err(e) = create_shortcut_with_aumid(
-                &exe_path,
-                &lnk_path,
-                &options.app_name,
-                &target_dir,
-                Some(&options.app_id),
-            ) {
+            if let Err(e) = tx.backup_or_track_external_file(&lnk_path).and_then(|_| {
+                create_shortcut_with_aumid(
+                    &exe_path,
+                    &lnk_path,
+                    &options.app_name,
+                    &target_dir,
+                    Some(&options.app_id),
+                )
+            }) {
                 tx.rollback();
                 INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
                 return Err(e);
             }
             let s = lnk_path.to_string_lossy().to_string();
-            shortcuts_created.push(s.clone());
-            tx.shortcuts_created.push(s);
+            shortcuts_created.push(s);
         }
     }
 
@@ -706,20 +731,21 @@ where
                 _ => start_menu,
             };
             let lnk_path = folder.join(format!("{}.lnk", options.app_name));
-            if let Err(e) = create_shortcut_with_aumid(
-                &exe_path,
-                &lnk_path,
-                &options.app_name,
-                &target_dir,
-                Some(&options.app_id),
-            ) {
+            if let Err(e) = tx.backup_or_track_external_file(&lnk_path).and_then(|_| {
+                create_shortcut_with_aumid(
+                    &exe_path,
+                    &lnk_path,
+                    &options.app_name,
+                    &target_dir,
+                    Some(&options.app_id),
+                )
+            }) {
                 tx.rollback();
                 INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
                 return Err(e);
             }
             let s = lnk_path.to_string_lossy().to_string();
-            shortcuts_created.push(s.clone());
-            tx.shortcuts_created.push(s);
+            shortcuts_created.push(s);
         }
     }
 
@@ -760,11 +786,9 @@ where
             return Err(e);
         }
     };
-    tx.registry_snapshot = Some(reg_snapshot.clone());
-    tx.registry_applied = true;
+    tx.record_main_registry(reg_snapshot.clone());
 
     // 8. Install bundled certificates & run declarative post-install hooks
-    let mut installed_certs: Vec<InstalledCertificateEntry> = Vec::new();
     if let Some(ref m) = authoritative {
         for cert in &m.certificates {
             match install_certificate_file_with_policy(
@@ -777,7 +801,7 @@ where
                 cert.allow_root_ca,
             ) {
                 Ok(entry) => {
-                    tx.installed_certificates.push(entry.clone());
+                    tx.record_certificate(entry.clone());
                     installed_certs.push(entry);
                 }
                 Err(e) => {
@@ -788,13 +812,9 @@ where
             }
         }
         if let Some(ref hooks) = m.hooks {
-            match run_declarative_hooks(&hooks.post_install, &target_dir) {
+            match run_declarative_hooks_in_tx(&hooks.post_install, &target_dir, &mut tx) {
                 Ok(hook_report) => {
-                    for c in hook_report.installed_certificates {
-                        tx.installed_certificates.push(c.clone());
-                        installed_certs.push(c);
-                    }
-                    tx.created_extra_files.extend(hook_report.created_files);
+                    installed_certs.extend(hook_report.installed_certificates);
                 }
                 Err(e) => {
                     tx.rollback();
@@ -838,7 +858,13 @@ where
         window_frame: authoritative.as_ref().map(|m| m.window_frame).unwrap_or(false),
     };
 
-    if let Err(e) = write_install_manifest(&install_manifest) {
+    let tci_dir = target_dir.join(".tci");
+    let manifest_file = tci_dir.join("manifest.json");
+    if let Err(e) = verify_path_contained_no_reparse(&target_dir, &tci_dir)
+        .and_then(|_| safe_create_dir_all(&target_dir, &tci_dir).map(|dirs| tx.track_created_dirs(dirs)))
+        .and_then(|_| tx.backup_or_track_file(&manifest_file))
+        .and_then(|_| write_install_manifest(&install_manifest))
+    {
         tx.rollback();
         INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
         return Err(e);
@@ -871,14 +897,48 @@ where
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+/// Validates that a `WriteRegistry` hook targets a vendor/application namespace under `Software\<Vendor>\...`
+/// (or `Software\Wow6432Node\<Vendor>\...`), strictly rejecting Windows OS/COM/Shell/Policy namespaces
+/// (`Microsoft`, `Classes`, `Policies`, `Clients`, `RegisteredApplications`, `ODBC`, `Khronos`, `tci-sandbox`).
 pub fn is_allowed_hook_registry_key(normalized_lower_key: &str) -> bool {
     if !normalized_lower_key.starts_with("software\\")
         || normalized_lower_key.len() <= 9
         || normalized_lower_key.contains("..")
+        || normalized_lower_key.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return false;
     }
+
+    let segments: Vec<&str> = normalized_lower_key.split('\\').collect();
+    if segments.iter().any(|s| s.trim().is_empty()) || segments.first() != Some(&"software") {
+        return false;
+    }
+
+    let vendor_idx = if segments.get(1) == Some(&"wow6432node") {
+        2
+    } else {
+        1
+    };
+
+    let Some(&vendor_seg) = segments.get(vendor_idx) else {
+        return false;
+    };
+
+    if matches!(
+        vendor_seg,
+        "microsoft"
+            | "classes"
+            | "policies"
+            | "clients"
+            | "registeredapplications"
+            | "wow6432node"
+            | "odbc"
+            | "khronos"
+            | "tci-sandbox"
+    ) {
+        return false;
+    }
+
     let blocked_fragments = [
         "\\image file execution options",
         "\\currentversion\\run",
@@ -890,13 +950,7 @@ pub fn is_allowed_hook_registry_key(normalized_lower_key: &str) -> bool {
         "\\control\\lsa",
         "\\session manager",
         "\\currentcontrolset\\services",
-        "software\\classes\\exefile",
-        "software\\classes\\lnkfile",
-        "software\\classes\\batfile",
-        "software\\classes\\cmdfile",
-        "software\\classes\\msi.package",
-        "software\\classes\\clsid",
-        "software\\microsoft\\windows nt\\currentversion",
+        "\\shell\\open\\command",
     ];
     !blocked_fragments
         .iter()
@@ -914,6 +968,7 @@ fn execute_single_hook(
     action: &HookAction,
     install_dir: &Path,
     report: &mut HookExecutionReport,
+    tx: &mut InstallTransaction,
 ) -> Result<(), String> {
     match action {
         HookAction::CopyFile { from, to, .. } => {
@@ -921,14 +976,29 @@ fn execute_single_hook(
                 .ok_or_else(|| format!("HOOK_ERROR: Invalid CopyFile source path '{}'.", from))?;
             let clean_to = sanitize_archive_entry_path(to)
                 .ok_or_else(|| format!("HOOK_ERROR: Invalid CopyFile target path '{}'.", to))?;
+            if !install_dir.exists() {
+                if let Some(parent) = install_dir.parent() {
+                    if is_reparse_point(parent) {
+                        return Err(format!(
+                            "SECURITY: Refusing to create install directory inside reparse point {:?}.",
+                            parent
+                        ));
+                    }
+                }
+                std::fs::create_dir_all(install_dir).map_err(|e| {
+                    format!("HOOK_ERROR: Failed creating install directory {:?}: {}", install_dir, e)
+                })?;
+            }
             let src = install_dir.join(clean_from);
             let dst = install_dir.join(clean_to);
             if let Some(p) = dst.parent() {
-                safe_create_dir_all(install_dir, p)
+                let created_dirs = safe_create_dir_all(install_dir, p)
                     .map_err(|e| format!("HOOK_ERROR: Failed creating directory {:?}: {}", p, e))?;
+                tx.track_created_dirs(created_dirs);
             }
             let mut src_file = safe_open_read(install_dir, &src)
                 .map_err(|e| format!("HOOK_ERROR: Failed opening CopyFile source {:?}: {}", src, e))?;
+            tx.backup_or_track_file(&dst)?;
             let mut dst_file = safe_create_file(install_dir, &dst)
                 .map_err(|e| format!("HOOK_ERROR: Failed creating CopyFile target {:?}: {}", dst, e))?;
             std::io::copy(&mut src_file, &mut dst_file)
@@ -995,37 +1065,65 @@ fn execute_single_hook(
                     ));
                 }
 
-                let (root, target_subkey) = if is_dry_run() {
+                let (effective_hive, root, target_subkey) = if is_dry_run() {
                     let rest = normalized_key.get(9..).unwrap_or("");
                     (
+                        "HKCU".to_string(),
                         RegKey::predef(HKEY_CURRENT_USER),
                         format!(r"Software\tci-sandbox\{}", rest),
                     )
+                } else if hive.eq_ignore_ascii_case("HKLM") {
+                    (
+                        "HKLM".to_string(),
+                        RegKey::predef(HKEY_LOCAL_MACHINE),
+                        normalized_key,
+                    )
                 } else {
-                    let root = if hive.eq_ignore_ascii_case("HKLM") {
-                        RegKey::predef(HKEY_LOCAL_MACHINE)
-                    } else {
-                        RegKey::predef(HKEY_CURRENT_USER)
-                    };
-                    (root, normalized_key)
+                    (
+                        "HKCU".to_string(),
+                        RegKey::predef(HKEY_CURRENT_USER),
+                        normalized_key,
+                    )
                 };
 
-                let (sub, _) = root.create_subkey(&target_subkey).map_err(|e| {
+                let previous_value = root
+                    .open_subkey_with_flags(&target_subkey, KEY_READ)
+                    .ok()
+                    .and_then(|k| k.get_raw_value(name).ok())
+                    .map(|rv| RegistryValueBackup::ExistingRaw {
+                        reg_type: rv.vtype,
+                        bytes: rv.bytes.into_owned(),
+                    })
+                    .unwrap_or(RegistryValueBackup::NotPresent);
+
+                let (sub, disp) = root.create_subkey(&target_subkey).map_err(|e| {
                     format!(
                         "HOOK_ERROR: Failed creating registry key '{}': {}",
                         target_subkey, e
                     )
                 })?;
+                let key_created_by_hook = disp == REG_CREATED_NEW_KEY;
                 sub.set_value(name, value).map_err(|e| {
+                    if key_created_by_hook {
+                        let _ = root.delete_subkey(&target_subkey);
+                    }
                     format!(
                         "HOOK_ERROR: Failed writing registry value '{}' in '{}': {}",
                         name, target_subkey, e
                     )
                 })?;
+
+                tx.record_hook_registry_undo(HookRegistryUndoEntry {
+                    hive: effective_hive,
+                    subkey: target_subkey,
+                    value_name: name.clone(),
+                    key_created_by_hook,
+                    previous_value,
+                });
             }
             #[cfg(not(target_os = "windows"))]
             {
-                let _ = (hive, key, name, value);
+                let _ = (hive, key, name, value, tx);
             }
             Ok(())
         }
@@ -1047,6 +1145,7 @@ fn execute_single_hook(
                 *remove_on_uninstall,
                 *allow_root_ca,
             )?;
+            tx.record_certificate(entry.clone());
             report.installed_certificates.push(entry);
             Ok(())
         }
@@ -1062,9 +1161,10 @@ fn hook_error_policy(action: &HookAction) -> HookErrorPolicy {
     }
 }
 
-pub fn run_declarative_hooks(
+pub fn run_declarative_hooks_in_tx(
     actions: &[HookAction],
     install_dir: &Path,
+    tx: &mut InstallTransaction,
 ) -> Result<HookExecutionReport, String> {
     if is_reparse_point(install_dir) {
         return Err("Refusing to run hooks inside a symlink/junction directory.".to_string());
@@ -1073,7 +1173,7 @@ pub fn run_declarative_hooks(
     let mut report = HookExecutionReport::default();
 
     for action in actions {
-        if let Err(err) = execute_single_hook(action, install_dir, &mut report) {
+        if let Err(err) = execute_single_hook(action, install_dir, &mut report, tx) {
             match hook_error_policy(action) {
                 HookErrorPolicy::Required => return Err(err),
                 HookErrorPolicy::BestEffort => {
@@ -1084,6 +1184,31 @@ pub fn run_declarative_hooks(
     }
 
     Ok(report)
+}
+
+pub fn run_declarative_hooks(
+    actions: &[HookAction],
+    install_dir: &Path,
+) -> Result<HookExecutionReport, String> {
+    let mut tx = InstallTransaction::begin(
+        install_dir.to_path_buf(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "perUser".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    match run_declarative_hooks_in_tx(actions, install_dir, &mut tx) {
+        Ok(report) => {
+            tx.commit();
+            Ok(report)
+        }
+        Err(err) => {
+            tx.rollback();
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]

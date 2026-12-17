@@ -3,6 +3,7 @@ export interface CertCommandOptions {
     subject?: string;
     store?: string;
     scope?: string;
+    hybrid?: boolean;
 }
 export interface ParsedCertInfo {
     format: 'PEM' | 'DER';

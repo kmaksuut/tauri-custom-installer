@@ -193,9 +193,41 @@ async function runCert(action = 'check', target, options = {}) {
     if (mode === 'keygen') {
         const outDir = node_path_1.default.resolve(process.cwd(), options.outDir || './certs');
         node_fs_1.default.mkdirSync(outDir, { recursive: true });
-        const kp = (0, sfx_1.generateEd25519Keypair)();
         const keyPath = node_path_1.default.join(outDir, 'tci-signing.key.pem');
         const pubPath = node_path_1.default.join(outDir, 'tci-signing.pub.hex');
+        if (options.hybrid) {
+            const kp = (0, sfx_1.generateHybridKeypair)();
+            const pqSeedPath = node_path_1.default.join(outDir, 'tci-signing-mldsa65.seed.hex');
+            const pqPubShaPath = node_path_1.default.join(outDir, 'tci-signing-mldsa65.pub.sha256');
+            node_fs_1.default.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+            node_fs_1.default.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
+            // Store ONLY the 32-byte (64-hex) FIPS 204 ML-DSA-65 seed, never the 4 KB expanded key
+            node_fs_1.default.writeFileSync(pqSeedPath, `${kp.mlDsa65SeedHex}\n`, { encoding: 'utf8', mode: 0o600 });
+            node_fs_1.default.writeFileSync(pqPubShaPath, `${kp.mlDsa65PublicKeySha256Hex}\n`, 'utf8');
+            console.log(picocolors_1.default.green('\n✔ Hybrid Ed25519 + FIPS 204 ML-DSA-65 SFX V4 signing keys generated:\n'));
+            console.log(`  Ed25519 Private Key (.pem):    ${picocolors_1.default.yellow(keyPath)} ${picocolors_1.default.gray('(do NOT commit to git!)')}`);
+            console.log(`  Ed25519 Public Key (.hex):     ${picocolors_1.default.cyan(pubPath)}`);
+            console.log(`  ML-DSA-65 Seed (32B .hex):     ${picocolors_1.default.yellow(pqSeedPath)} ${picocolors_1.default.gray('(do NOT commit to git!)')}`);
+            console.log(`  ML-DSA-65 Pub SHA-256 (.sha256): ${picocolors_1.default.cyan(pqPubShaPath)}`);
+            console.log(`  Ed25519 Pubkey Hex:            ${picocolors_1.default.white(kp.publicKeyHex)}`);
+            console.log(`  ML-DSA-65 Pubkey SHA-256:      ${picocolors_1.default.white(kp.mlDsa65PublicKeySha256Hex)}`);
+            console.log(picocolors_1.default.cyan('\nRuntime pinning & build configuration:\n'));
+            console.log(`  TCI_TRUSTED_PUBKEY_HEX=${kp.publicKeyHex}`);
+            console.log(`  TCI_TRUSTED_PQ_PUBKEY_SHA256=${kp.mlDsa65PublicKeySha256Hex}`);
+            console.log(`  TCI_REQUIRE_HYBRID=1`);
+            console.log(JSON.stringify({
+                sign: {
+                    ed25519PrivateKeyPath: node_path_1.default.relative(process.cwd(), keyPath).replace(/\\/g, '/'),
+                    ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
+                    ed25519PublicKeyHex: kp.publicKeyHex,
+                    mlDsa65SeedPath: node_path_1.default.relative(process.cwd(), pqSeedPath).replace(/\\/g, '/'),
+                    mlDsa65SeedEnv: 'TCI_SIGNING_MLDSA65_SEED',
+                    mlDsa65PublicKeySha256: kp.mlDsa65PublicKeySha256Hex,
+                },
+            }, null, 2));
+            return;
+        }
+        const kp = (0, sfx_1.generateEd25519Keypair)();
         node_fs_1.default.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
         node_fs_1.default.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
         console.log(picocolors_1.default.green('\n✔ Ed25519 SFX V3 publisher signing keypair generated:\n'));
@@ -239,28 +271,53 @@ async function runCert(action = 'check', target, options = {}) {
             return;
         }
         const info = (0, sfx_1.inspectSfxExecutable)(absTarget);
+        let pinInfo;
+        try {
+            pinInfo = (0, sfx_1.inspectRuntimePinnedPubkey)(absTarget);
+        }
+        catch (err) {
+            console.error(picocolors_1.default.red(`❌ Runtime pin inspection failed: ${err instanceof Error ? err.message : String(err)}`));
+            process.exit(1);
+        }
         console.log(picocolors_1.default.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absTarget}\n`));
         console.log(`  File Size:            ${info.fileSizeBytes} bytes`);
+        if (pinInfo?.hasPinMarker) {
+            console.log(`  Runtime Pin Marker:   ${pinInfo.isPinned && pinInfo.hasPqPin
+                ? picocolors_1.default.green(`PINNED HYBRID (Ed25519=${pinInfo.pinnedPubkeyHex}, ML-DSA-65 SHA-256=${pinInfo.pinnedPqPubkeySha256Hex})`)
+                : pinInfo.isPinned
+                    ? picocolors_1.default.green(`PINNED (${pinInfo.pinnedPubkeyHex})`)
+                    : picocolors_1.default.yellow('UNPINNED (debug stub)')}`);
+        }
+        else {
+            console.log(`  Runtime Pin Marker:   ${picocolors_1.default.yellow('NOT PRESENT')}`);
+        }
         console.log(`  TCI SFX Footer:       ${info.hasFooter
-            ? picocolors_1.default.green(info.isV3Signed
-                ? 'VALID (V3 Ed25519 Signed + Armored)'
-                : info.isV2Armored
-                    ? 'VALID (V2 Armored)'
-                    : 'VALID (V1)')
+            ? info.isV4HybridSigned
+                ? picocolors_1.default.green('VALID (V4 Hybrid Ed25519 + FIPS 204 ML-DSA-65 Signed + Armored)')
+                : info.isV3Signed
+                    ? picocolors_1.default.green('VALID (V3 Ed25519 Signed + Armored)')
+                    : info.isV2Armored
+                        ? picocolors_1.default.red('REJECTED (Unsigned V2 Armored; SFX V3/V4 required)')
+                        : picocolors_1.default.red('REJECTED (Unsigned V1; SFX V3/V4 required)')
             : picocolors_1.default.red('NOT FOUND')}`);
         if (info.hasFooter) {
             console.log(`  Format Version:       V${info.formatVersion}`);
             console.log(`  Footer Offset:        ${info.footerOffset}`);
             console.log(`  Authenticode Trailer: ${info.hasAuthenticodeTrailer ? picocolors_1.default.green('PRESENT (coexistence valid)') : picocolors_1.default.yellow('Not detected (unsigned)')}`);
-            if (info.isV3Signed) {
-                console.log(`  Ed25519 Signature:    ${info.signatureValid ? picocolors_1.default.green('VALID') : picocolors_1.default.red('INVALID')}`);
+            if (info.isV4HybridSigned || info.isV3Signed) {
+                console.log(`  Ed25519 Signature:    ${(info.ed25519SignatureValid ?? info.signatureValid) ? picocolors_1.default.green('VALID') : picocolors_1.default.red('INVALID')}`);
+                if (info.isV4HybridSigned) {
+                    console.log(`  ML-DSA-65 Signature:  ${info.mlDsa65SignatureValid ? picocolors_1.default.green('VALID') : picocolors_1.default.red('INVALID')}`);
+                    console.log(`  ML-DSA-65 Pub SHA256: ${info.mlDsa65PubkeySha256Hex}`);
+                    console.log(`  Sigblock Size:        ${info.sigblockSize} bytes`);
+                }
                 console.log(`  Runtime SHA-256:      ${info.runtimeDigestValid ? picocolors_1.default.green('MATCH') : picocolors_1.default.red('MISMATCH')} (${info.runtimeSha256Hex})`);
                 console.log(`  Signer Public Key:    ${info.ed25519PubkeyHex}`);
                 console.log(`  Manifest SHA-256:     ${info.manifestSha256Hex}`);
             }
             console.log(`  Payload SHA-256:      ${info.payloadSha256Hex}`);
             console.log(`  UI Archive SHA-256:   ${info.uiSha256Hex}`);
-            if (info.isV3Signed && !info.signatureValid) {
+            if ((!info.isV3Signed && !info.isV4HybridSigned) || !info.signatureValid) {
                 process.exit(1);
             }
         }

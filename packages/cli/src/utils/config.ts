@@ -74,6 +74,9 @@ export interface TciUserConfig {
     ed25519PrivateKeyPath?: string;
     ed25519PrivateKeyEnv?: string;
     ed25519PublicKeyHex?: string;
+    mlDsa65SeedPath?: string;
+    mlDsa65SeedEnv?: string;
+    mlDsa65PublicKeySha256?: string;
   };
   output?: string;
   arch?: Array<'x64' | 'arm64' | 'x86'>;
@@ -117,6 +120,9 @@ export interface AppConfig {
   ed25519PrivateKeyPath?: string;
   ed25519PrivateKeyEnv?: string;
   ed25519PublicKeyHex?: string;
+  mlDsa65SeedPath?: string;
+  mlDsa65SeedEnv?: string;
+  mlDsa65PublicKeySha256?: string;
   createUpdaterArtifacts: boolean;
   windowFrame: boolean;
 }
@@ -169,6 +175,9 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   let ed25519PrivateKeyPath: string | undefined;
   let ed25519PrivateKeyEnv: string | undefined;
   let ed25519PublicKeyHex: string | undefined;
+  let mlDsa65SeedPath: string | undefined;
+  let mlDsa65SeedEnv: string | undefined;
+  let mlDsa65PublicKeySha256: string | undefined;
   let certificates: TciCertificateConfig[] = [];
   let createUpdaterArtifacts = false;
   let installMode: 'perUser' | 'perMachine' | 'both' = 'perUser';
@@ -315,6 +324,15 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   if (userConfig.sign?.ed25519PublicKeyHex) {
     ed25519PublicKeyHex = userConfig.sign.ed25519PublicKeyHex;
   }
+  if (userConfig.sign?.mlDsa65SeedPath) {
+    mlDsa65SeedPath = userConfig.sign.mlDsa65SeedPath;
+  }
+  if (userConfig.sign?.mlDsa65SeedEnv) {
+    mlDsa65SeedEnv = userConfig.sign.mlDsa65SeedEnv;
+  }
+  if (userConfig.sign?.mlDsa65PublicKeySha256) {
+    mlDsa65PublicKeySha256 = userConfig.sign.mlDsa65PublicKeySha256;
+  }
   if (Array.isArray(userConfig.certificates)) {
     certificates = userConfig.certificates.filter((c) => Boolean(c && c.path));
   }
@@ -374,6 +392,9 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
     ed25519PrivateKeyPath,
     ed25519PrivateKeyEnv,
     ed25519PublicKeyHex,
+    mlDsa65SeedPath,
+    mlDsa65SeedEnv,
+    mlDsa65PublicKeySha256,
     createUpdaterArtifacts,
     windowFrame: userConfig.ui?.window?.frame ?? false,
   };

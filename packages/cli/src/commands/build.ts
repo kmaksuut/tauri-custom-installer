@@ -5,7 +5,13 @@ import { createPayloadArchiveDetailed, createZipArchive } from '../utils/archive
 import { type AppConfig, detectAppConfig, detectPackageManager } from '../utils/config';
 import { resolveTauriCliCommand, runProcess, splitCommandLine, tryExecOutput } from '../utils/exec';
 import { obfuscateUiBundleDirectory } from '../utils/obfuscator';
-import { buildSfxExecutable, extractRawEd25519PublicKey } from '../utils/sfx';
+import {
+  buildSfxExecutable,
+  deriveMlDsa65FromSeedHex,
+  extractRawEd25519PublicKey,
+  inspectRuntimePinnedPubkey,
+  verifyRuntimeBinaryPin,
+} from '../utils/sfx';
 import { findSignToolExecutable, parseCertificateFile } from './cert';
 import { getCliRootDir } from './init';
 
@@ -15,13 +21,44 @@ export interface BuildOptions {
   skipAppBuild?: boolean;
   arch?: string;
   sign?: boolean;
-  allowUnpinned?: boolean;
   dryRun?: boolean;
 }
 
 export interface ResolvedSigningKey {
   signingPrivateKeyPem?: string;
   derivedPubkeyHex?: string;
+  mlDsa65SeedHex?: string;
+  derivedPqPubkeySha256Hex?: string;
+}
+
+export function validatePrivateKeyFileHygiene(filePath: string, cwd?: string): void {
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Signing secret file not found: ${filePath}`);
+  }
+  const st = fs.lstatSync(filePath);
+  if (st.isSymbolicLink()) {
+    throw new Error(
+      `SECURITY: Refusing to read signing key/seed through a symbolic link: ${filePath}`
+    );
+  }
+  if (!st.isFile()) {
+    throw new Error(`SECURITY: Signing key/seed path is not a regular file: ${filePath}`);
+  }
+  if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+    console.warn(
+      pc.yellow(
+        `  ⚠ Security Warning: Private signing secret '${filePath}' has group/world permissions (${(st.mode & 0o777).toString(8)}). Restrict with 'chmod 600'.`
+      )
+    );
+  }
+  if (cwd) {
+    const tracked = tryExecOutput('git', ['ls-files', '--error-unmatch', filePath], cwd);
+    if (tracked && tracked.length > 0) {
+      throw new Error(
+        `SECURITY: Private signing secret '${filePath}' is tracked by git! Remove it with 'git rm --cached' and rotate your signing key immediately.`
+      );
+    }
+  }
 }
 
 export function resolveAndValidateSigningKey(
@@ -29,7 +66,9 @@ export function resolveAndValidateSigningKey(
   appConfig: Pick<
     AppConfig,
     'ed25519PrivateKeyEnv' | 'ed25519PrivateKeyPath' | 'ed25519PublicKeyHex'
-  >
+  > &
+    Partial<Pick<AppConfig, 'mlDsa65SeedEnv' | 'mlDsa65SeedPath' | 'mlDsa65PublicKeySha256'>>,
+  options: { requireKey?: boolean } = {}
 ): ResolvedSigningKey {
   let signingPrivateKeyPem: string | undefined;
   const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
@@ -40,14 +79,46 @@ export function resolveAndValidateSigningKey(
     if (!fs.existsSync(resolvedKeyPath)) {
       throw new Error(`Ed25519 signing private key file not found: ${resolvedKeyPath}`);
     }
+    validatePrivateKeyFileHygiene(resolvedKeyPath, cwd);
     signingPrivateKeyPem = fs.readFileSync(resolvedKeyPath, 'utf8');
   }
 
+  let mlDsa65SeedHex: string | undefined;
+  const pqSeedEnvName = appConfig.mlDsa65SeedEnv || 'TCI_SIGNING_MLDSA65_SEED';
+  if (process.env[pqSeedEnvName]?.trim()) {
+    mlDsa65SeedHex = process.env[pqSeedEnvName]!.trim();
+  } else if (appConfig.mlDsa65SeedPath) {
+    const resolvedSeedPath = path.resolve(cwd, appConfig.mlDsa65SeedPath);
+    if (!fs.existsSync(resolvedSeedPath)) {
+      throw new Error(`ML-DSA-65 signing seed file not found: ${resolvedSeedPath}`);
+    }
+    validatePrivateKeyFileHygiene(resolvedSeedPath, cwd);
+    mlDsa65SeedHex = fs.readFileSync(resolvedSeedPath, 'utf8').trim();
+  }
+
   const configuredPubkey = appConfig.ed25519PublicKeyHex?.trim().toLowerCase();
+  const configuredPqSha = appConfig.mlDsa65PublicKeySha256?.trim().toLowerCase();
+
+  if (!mlDsa65SeedHex && configuredPqSha) {
+    throw new Error(
+      `mlDsa65PublicKeySha256 is configured (${configuredPqSha}), but no ML-DSA-65 seed (${pqSeedEnvName} or sign.mlDsa65SeedPath) was provided.`
+    );
+  }
+
   if (!signingPrivateKeyPem) {
+    if (mlDsa65SeedHex) {
+      throw new Error(
+        `ML-DSA-65 seed is configured, but no Ed25519 private signing key (${envKeyName} or sign.ed25519PrivateKeyPath) was provided. SFX V4 hybrid signing requires both keys.`
+      );
+    }
     if (configuredPubkey) {
       throw new Error(
         `ed25519PublicKeyHex is configured (${configuredPubkey}), but no Ed25519 private signing key (${envKeyName} or sign.ed25519PrivateKeyPath) was provided.`
+      );
+    }
+    if (options.requireKey) {
+      throw new Error(
+        `Release builds require an Ed25519 publisher signing key (${envKeyName} or sign.ed25519PrivateKeyPath). Run 'tci cert keygen' (or 'tci cert keygen --hybrid') to generate one.`
       );
     }
     return {};
@@ -63,9 +134,23 @@ export function resolveAndValidateSigningKey(
     );
   }
 
+  let derivedPqPubkeySha256Hex: string | undefined;
+  if (mlDsa65SeedHex) {
+    const derivedPq = deriveMlDsa65FromSeedHex(mlDsa65SeedHex);
+    mlDsa65SeedHex = derivedPq.seedBytes.toString('hex');
+    derivedPqPubkeySha256Hex = derivedPq.publicKeySha256Hex.toLowerCase();
+    if (configuredPqSha && configuredPqSha !== derivedPqPubkeySha256Hex) {
+      throw new Error(
+        `ML-DSA-65 public key SHA-256 mismatch: configured mlDsa65PublicKeySha256 (${configuredPqSha}) does not match key derived from ML-DSA-65 seed (${derivedPqPubkeySha256Hex}).`
+      );
+    }
+  }
+
   return {
     signingPrivateKeyPem,
     derivedPubkeyHex,
+    mlDsa65SeedHex,
+    derivedPqPubkeySha256Hex,
   };
 }
 
@@ -363,12 +448,21 @@ export async function runBuild(options: BuildOptions): Promise<void> {
   const isRelease = options.debug ? false : options.release !== false;
   const profileDirName = isRelease ? 'release' : 'debug';
   const targetTriple = resolveHostTargetTriple(options.arch);
-  const archLabel = targetTriple.startsWith('aarch64')
+  const archLabel = targetTriple.startsWith('arm64') || targetTriple.startsWith('aarch64')
     ? 'arm64'
     : targetTriple.startsWith('i686')
       ? 'x86'
       : 'x64';
   const pm = detectPackageManager(cwd);
+
+  const {
+    signingPrivateKeyPem,
+    derivedPubkeyHex,
+    mlDsa65SeedHex,
+    derivedPqPubkeySha256Hex,
+  } = options.dryRun
+    ? resolveAndValidateSigningKey(cwd, appConfig, { requireKey: false })
+    : resolveAndValidateSigningKey(cwd, appConfig, { requireKey: isRelease });
 
   console.log(
     pc.cyan(
@@ -494,27 +588,15 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     uiZipBytes = await createZipArchive(uiDistDir, uiZipPath);
   }
 
-  const { signingPrivateKeyPem, derivedPubkeyHex } = resolveAndValidateSigningKey(
-    cwd,
-    appConfig
-  );
-
   // Step 4: Resolve or compile runtime stub and assemble single-file SFX executable
   console.log(pc.blue(`\n[4/4] Assembling standalone setup executable...`));
-  if (isRelease && !derivedPubkeyHex) {
-    console.log(
-      pc.yellow(
-        '  ⚠ Release build has no Ed25519 publisher signing key configured; runtime will not be publisher-pinned. Run `tci cert keygen` and set TCI_SIGNING_PRIVATE_KEY for SFX V3 verification.'
-      )
-    );
-  }
   const runtimeExePath = await resolveOrBuildRuntimeExecutable(
     cwd,
     installerDir,
     appConfig,
     isRelease,
     derivedPubkeyHex,
-    options.allowUnpinned
+    derivedPqPubkeySha256Hex
   );
 
   const outputDist = path.resolve(cwd, appConfig.outputDir || './dist');
@@ -563,6 +645,9 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     outputExePath: finalSetupPath,
     armor: shouldArmorAndObfuscate,
     signingPrivateKeyPem,
+    mlDsa65SeedHex,
+    allowUnsignedLegacy: false,
+    verifyRuntimePin: Boolean(derivedPubkeyHex),
   });
 
   if (compatSetupPath !== finalSetupPath) {
@@ -637,11 +722,13 @@ export async function runBuild(options: BuildOptions): Promise<void> {
   );
   console.log(
     `${pc.cyan('│')} ${pc.bold('SFX Protection:')}   ${
-      sfxResult.isV3Signed
-        ? 'V3 Ed25519 Signed + V3 CTR Armor + UI Obfuscation'
-        : sfxResult.isV2Armored
-          ? 'V2 SHA-256 CTR + UI Obfuscation'
-          : 'V1 Plaintext'
+      sfxResult.isV4HybridSigned
+        ? 'V4 Hybrid Ed25519 + FIPS 204 ML-DSA-65 Signed + V3 CTR Armor + UI Obfuscation'
+        : sfxResult.isV3Signed
+          ? 'V3 Ed25519 Signed + V3 CTR Armor + UI Obfuscation'
+          : sfxResult.isV2Armored
+            ? 'V2 SHA-256 CTR + UI Obfuscation'
+            : 'V1 Plaintext'
     }`
   );
   if (stagedCertificates.length > 0) {
@@ -722,26 +809,56 @@ function resolveSetupLogoPng(cwd: string, installerDir: string): string | null {
   return null;
 }
 
-async function resolveOrBuildRuntimeExecutable(
+export async function resolveOrBuildRuntimeExecutable(
   _cwd: string,
   installerDir: string,
   appConfig: AppConfig,
   isRelease: boolean,
   pinnedPubkeyHex?: string,
-  allowUnpinned?: boolean
+  pinnedPqPubkeySha256Hex?: string
 ): Promise<string> {
   const profileDirName = isRelease ? 'release' : 'debug';
+  if (isRelease && !pinnedPubkeyHex) {
+    throw new Error(
+      'Release builds require a publisher Ed25519 key to compile or verify a pinned runtime.'
+    );
+  }
 
   // 1. Explicit TCI_RUNTIME_PATH environment variable
-  if (process.env.TCI_RUNTIME_PATH && fs.existsSync(process.env.TCI_RUNTIME_PATH)) {
-    return process.env.TCI_RUNTIME_PATH;
+  const envRuntime = process.env.TCI_RUNTIME_PATH?.trim();
+  if (envRuntime) {
+    if (!fs.existsSync(envRuntime)) {
+      throw new Error(`TCI_RUNTIME_PATH points to a non-existent file: ${envRuntime}`);
+    }
+    if (pinnedPubkeyHex) {
+      verifyRuntimeBinaryPin(envRuntime, pinnedPubkeyHex, pinnedPqPubkeySha256Hex);
+    }
+    return envRuntime;
   }
 
   const vendorRuntime = path.join(getCliRootDir(), 'vendor', 'runtime', 'tci-runtime.exe');
 
-  // 2. When no publisher key pinning is configured, reuse packaged prebuilt runtime if present
-  if (!pinnedPubkeyHex && fs.existsSync(vendorRuntime)) {
-    return vendorRuntime;
+  // 2. Reuse prebuilt vendor runtime only if pin matches (or unpinned in debug mode)
+  if (fs.existsSync(vendorRuntime)) {
+    if (pinnedPubkeyHex) {
+      const info = inspectRuntimePinnedPubkey(vendorRuntime);
+      const pqMatch = pinnedPqPubkeySha256Hex
+        ? info.hasPqPin &&
+          info.requiresHybridV4 &&
+          info.pinnedPqPubkeySha256Hex === pinnedPqPubkeySha256Hex.toLowerCase()
+        : !info.requiresHybridV4;
+      if (
+        info.hasPinMarker &&
+        info.isPinned &&
+        info.requiresPinnedV3 &&
+        info.pinnedPubkeyHex === pinnedPubkeyHex.toLowerCase() &&
+        pqMatch
+      ) {
+        return vendorRuntime;
+      }
+    } else {
+      return vendorRuntime;
+    }
   }
 
   // 3. If installer/src-tauri exists, build (or recompile with pinned key) its runtime binary
@@ -771,6 +888,12 @@ async function resolveOrBuildRuntimeExecutable(
       if (fs.existsSync(prebuiltRuntime)) {
         return prebuiltRuntime;
       }
+    } else if (pinnedPqPubkeySha256Hex) {
+      console.log(
+        pc.cyan(
+          `  🔒 Compiling hybrid publisher-pinned runtime (Ed25519=${pinnedPubkeyHex.slice(0, 12)}..., ML-DSA-65=${pinnedPqPubkeySha256Hex.slice(0, 12)}..., TCI_REQUIRE_HYBRID=1)...`
+        )
+      );
     } else {
       console.log(
         pc.cyan(
@@ -788,16 +911,21 @@ async function resolveOrBuildRuntimeExecutable(
           ? {
               TCI_TRUSTED_PUBKEY_HEX: pinnedPubkeyHex,
               TCI_REQUIRE_PINNED_V3: '1',
+              ...(pinnedPqPubkeySha256Hex
+                ? {
+                    TCI_TRUSTED_PQ_PUBKEY_SHA256: pinnedPqPubkeySha256Hex,
+                    TCI_REQUIRE_HYBRID: '1',
+                  }
+                : {}),
             }
           : undefined,
       }
     );
 
+    let builtExe: string | null = null;
     if (exactBinName && fs.existsSync(path.join(binDir, exactBinName))) {
-      return path.join(binDir, exactBinName);
-    }
-
-    if (fs.existsSync(binDir)) {
+      builtExe = path.join(binDir, exactBinName);
+    } else if (fs.existsSync(binDir)) {
       const files = fs.readdirSync(binDir);
       const found = files.find(
         (f) =>
@@ -809,22 +937,21 @@ async function resolveOrBuildRuntimeExecutable(
             f.toLowerCase().includes(appConfig.appName.toLowerCase().replace(/[^a-z0-9]/g, '')))
       );
       if (found) {
-        return path.join(binDir, found);
+        builtExe = path.join(binDir, found);
       }
+    }
+
+    if (builtExe) {
+      if (pinnedPubkeyHex) {
+        verifyRuntimeBinaryPin(builtExe, pinnedPubkeyHex, pinnedPqPubkeySha256Hex);
+      }
+      return builtExe;
     }
   }
 
-  if (pinnedPubkeyHex && fs.existsSync(vendorRuntime)) {
-    if (allowUnpinned) {
-      console.log(
-        pc.yellow(
-          '  ⚠ --allow-unpinned enabled: falling back to unpinned prebuilt tci-runtime.exe (publisher identity is NOT compile-time pinned!).'
-        )
-      );
-      return vendorRuntime;
-    }
+  if (pinnedPubkeyHex) {
     throw new Error(
-      `Ed25519 signing key is configured (${pinnedPubkeyHex.slice(0, 12)}...), but no installer/src-tauri crate was found to compile a publisher-pinned runtime. Either provide installer/src-tauri, set TCI_RUNTIME_PATH to a runtime compiled with TCI_TRUSTED_PUBKEY_HEX=${pinnedPubkeyHex}, or pass --allow-unpinned.`
+      `Ed25519 signing key is configured (${pinnedPubkeyHex.slice(0, 12)}...), and unpinned runtimes are prohibited. Provide installer/src-tauri to compile a pinned runtime or set TCI_RUNTIME_PATH to a runtime compiled with TCI_TRUSTED_PUBKEY_HEX=${pinnedPubkeyHex}.`
     );
   }
 
@@ -862,6 +989,11 @@ async function signExecutableIfConfigured(
         if (!password) {
           return 'Signing failed (Configured PFX password environment variable is not set)';
         }
+        console.warn(
+          pc.yellow(
+            '  ⚠ Security Notice: Passing PFX password via signtool `/p` exposes it transiently in local process argv. Prefer `sign.certificateThumbprint` (Windows Certificate Store) or `sign.command` (HSM/KMS/Trusted Signing) in shared CI environments.'
+          )
+        );
         args.push('/p', password);
       }
       args.push(

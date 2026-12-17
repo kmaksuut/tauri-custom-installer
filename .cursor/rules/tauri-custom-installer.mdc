@@ -6,20 +6,18 @@ alwaysApply: true
 
 # Tauri Custom Installer Rules
 
-1. **Follow `AGENTS.md` & `llms-full.txt`**: Keep architecture, Single-File SFX V3 boundaries, and template parity aligned with root `AGENTS.md`.
+1. **Follow `AGENTS.md` & `llms-full.txt`**: Keep architecture, Single-File SFX V3/V4 Hybrid boundaries, and template parity aligned with root `AGENTS.md`.
 2. **Rust Core (`packages/core/src/*.rs`, `packages/core/build.rs`)**:
-   - Read privileged app metadata from `get_authoritative_manifest()`, never frontend IPC parameters; fail closed in release builds.
-   - Use Win32 COM (`shortcuts.rs`), Shell `ShellExecuteW` (`commands.rs`), CryptoAPI (`certs.rs`), and `winreg` (`registry.rs`); never shell out to `powershell`, `cmd.exe`, `wscript`, `cscript`, `certutil`, or `rundll32`.
-   - Maintain backward compatibility (`#[serde(default)]`) on `InstallManifest` and `InstalledFileEntry` in `models.rs`.
-   - Use handle-verified `safe_fs` primitives (`safe_create_dir_all`, `safe_create_file`, `safe_open_read`, `lock_verified_executable`, `create_restricted_directory`, `safe_remove_file`) and `sanitize_archive_entry_path` / `is_reparse_point` across extraction, hooks, certificates, and uninstallation.
-   - Preserve handle-retained `GetProcessTimes` verification in `process.rs`, `InstallTransaction` rollback in `transaction.rs`, mandatory certificate SHA-256 thumbprint pinning (`MISSING_THUMBPRINT`), and `TCI_DRY_RUN=1` sandbox isolation (`HKCU\Software\tci-sandbox\...`).
-   - Never add `script-src 'unsafe-inline'` to CSP in `lib.rs`, `packages/runtime/tauri.conf.json`, or any template `tauri.conf.json`.
+   - Keep `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`, mandatory release Ed25519 pinning, unconditional V1/V2 rejection, and SFX V4 Hybrid (`TCI_REQUIRE_HYBRID=1` + `TCI_TRUSTED_PQ_PUBKEY_SHA256`) `AND` verification.
+   - Read privileged app metadata from `get_authoritative_manifest()`, never frontend IPC parameters; fail closed in release builds and keep `TCI_DRY_RUN=1` gated behind `#[cfg(debug_assertions)]`.
+   - Use Win32 COM (`shortcuts.rs`), DWM (`window.rs`), Shell `ShellExecuteW` (`commands.rs`), CryptoAPI (`certs.rs`), and `winreg` (`registry.rs`); never shell out to `powershell`, `cmd.exe`, `wscript`, `cscript`, `certutil`, or `rundll32`.
+   - Use handle-verified `safe_fs` primitives, unified LIFO `InstallTransaction` backup/restore, `sanitize_archive_entry_path` (blocking `.tci-backup`, `.tci-tx-backup`, `.tci/*` metadata), `is_reparse_point`, handle-retained `process.rs` (`close_running_app_processes_strict`), mandatory certificate SHA-256 thumbprint pinning (`MISSING_THUMBPRINT`), and vendor-namespace `is_allowed_hook_registry_key`.
+   - Never add `script-src 'unsafe-inline'` or `'wasm-unsafe-eval'` to CSP, and never add `core:default` back to `capabilities/default.json`.
 3. **TypeScript CLI & SDK (`packages/cli`, `packages/client`)**:
-   - Use `getCliRootDir()` (`init.ts`) for packaged assets (`templates/`, `vendor/`), `resolveTauriCliCommand()` (`exec.ts`) for Tauri CLI discovery (`tauri.exe`, `tauri.cmd`, `tauri`, `cargo tauri`), and `splitCommandLine()` when parsing user commands.
-   - Preserve `bin/tci.js` invoking `createProgram().parse(process.argv)` and keep auto-pinned SFX V3 runtime builds (`TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1`) fail-closed unless `--allow-unpinned` is passed.
-   - Keep `tci.config.json` backwards-compatible and support `tci init`, `dev [--tauri]`, `build`, `cert`, `winget`, `upgrade`, `clean`, and `check`.
+   - Use `getCliRootDir()` (`init.ts`) for packaged assets (`templates/`, `vendor/`), `resolveTauriCliCommand()` (`exec.ts`) for Tauri CLI discovery, `validatePrivateKeyFileHygiene()` for signing secrets, and `splitCommandLine()` when parsing user commands.
+   - Preserve `bin/tci.js` invoking `createProgram().parse(process.argv)`, keep release signing mandatory (no `--allow-unpinned`), support `tci cert keygen --hybrid` (32-byte ML-DSA-65 seeds), and verify `TCI_RUNTIME_PATH` pins.
 4. **UI Templates (`templates/*`)**:
    - Use `@tauri-custom-installer/client` (`InstallerApi` / `createInstallerStore`).
    - Always validate paths via `validateInstallPath`, check running processes via `checkRunning` (passing `process_ids` to `killRunning`), handle `ELEVATION_REQUIRED` / `requestElevation()` when applicable, and display clear error/recovery states.
 5. **Continuous Verification**:
-   - After edits, run `npm run orchestrate`, `cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings`, `cargo audit`, and `bun audit --audit-level=high`.
+   - After edits, run `npm run orchestrate`, `cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings`, `cargo audit`, and `bun audit --audit-level=moderate`.

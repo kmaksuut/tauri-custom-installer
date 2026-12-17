@@ -11,6 +11,9 @@ members = [
     "examples/sample-tauri-app/src-tauri",
     "examples/sample-tauri-app/installer/src-tauri",
 ]
+exclude = [
+    "packages/core/fuzz",
+]
 
 [profile.release]
 opt-level = "s"

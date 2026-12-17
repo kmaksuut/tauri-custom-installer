@@ -55,7 +55,7 @@ copyFilteredDir(
 copyFilteredDir(
   path.join(repoRoot, 'packages', 'core'),
   path.join(vendorDir, 'core'),
-  new Set(['dist', 'tests'])
+  new Set(['dist', 'tests', 'fuzz'])
 );
 
 const runtimeExe = path.join(repoRoot, 'target', 'release', 'tci-runtime.exe');

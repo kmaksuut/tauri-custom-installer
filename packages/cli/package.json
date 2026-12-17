@@ -1,6 +1,6 @@
 {
   "name": "@tauri-custom-installer/cli",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "CLI toolkit for Tauri Custom Installer — build custom Tauri v2 installers with Tauri v2 itself",
   "publishConfig": {
     "access": "public"
@@ -25,7 +25,7 @@
     "vendor"
   ],
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "scripts": {
     "build": "tsc && node scripts/bundle-assets.cjs",
@@ -33,13 +33,12 @@
     "test": "bun test"
   },
   "dependencies": {
-    "archiver": "^7.0.1",
+    "@noble/post-quantum": "^0.8.0",
     "commander": "^13.1.0",
     "picocolors": "^1.1.1",
     "resedit": "^2"
   },
   "devDependencies": {
-    "@types/archiver": "^6.0.3",
     "@types/node": "^22.13.1",
     "typescript": "^5.7.3"
   },

@@ -38,10 +38,10 @@ Use `InstallerApi` (or `createInstallerStore` / framework hooks) from `@tauri-cu
 ## `tci://` Protocol, Strict CSP & Media/3D Templates
 
 When a Single-File SFX executable runs in production, UI assets are served from an appended `ui.zip` via the custom `tci://` URI scheme (`packages/core/src/lib.rs`).
-- **Strict CSP**: Never add `'unsafe-inline'` to `script-src` in `src-tauri/tauri.conf.json` or inline `<script>` blocks in `index.html`. Release obfuscation externalizes its guard to `tci-guard.js`.
+- **Strict CSP**: Never add `'unsafe-inline'` or `'wasm-unsafe-eval'` to `script-src` in `src-tauri/tauri.conf.json` or inline `<script>` blocks in `index.html`. Release obfuscation externalizes its guard to `tci-guard.js`.
 - Supported MIME types include `.html`, `.js`, `.mjs`, `.css`, `.json`, `.wasm`, `.glb`, `.gltf`, `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp`, `.ico`, `.woff`, `.woff2`, `.ttf`, `.otf`, `.mp3`, `.wav`, and `.ogg`.
 - Relative URLs from bundled Vite assets (`assets/...`) work directly under `tci://`. Keep `base: './'` or default relative Vite asset paths.
-- WebGL, Three.js shaders, Wasm (`'wasm-unsafe-eval'`), `blob:` workers, and Web Audio synthesis are permitted under the built-in CSP.
+- WebGL, Three.js shaders, `blob:` workers, and Web Audio synthesis are permitted under the built-in CSP.
 
 ## Testing a Template Locally
 

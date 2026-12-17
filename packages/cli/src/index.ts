@@ -45,7 +45,6 @@ export function createProgram(): Command {
     .option('--skip-app-build', 'Skip building the main Tauri app before bundling')
     .option('--arch <architecture>', 'Target architecture: x64, arm64, x86', 'x64')
     .option('--sign', 'Sign generated installer using config certificate/command')
-    .option('--allow-unpinned', 'Allow using unpinned prebuilt runtime even when SFX V3 signing key is configured')
     .option('--dry-run', 'Show build steps without creating output artifacts')
     .action(runBuild);
 
@@ -82,11 +81,12 @@ export function createProgram(): Command {
 
   program
     .command('cert [action] [target]')
-    .description('Inspect, generate, or verify Windows certificates and SFX V3 Ed25519 layouts (check | generate | keygen | verify)')
-    .option('--out-dir <dir>', 'Output directory for generated dev certificate', './certs')
+    .description('Inspect, generate, or verify Windows certificates and SFX V3/V4 hybrid Ed25519 + ML-DSA-65 layouts (check | generate | keygen | verify)')
+    .option('--out-dir <dir>', 'Output directory for generated dev certificate or signing keys', './certs')
     .option('--subject <cn>', 'Subject Common Name for generated dev certificate', 'Tauri Custom Installer Dev')
     .option('--store <store>', 'Target Windows certificate store snippet (Root | TrustedPublisher | CA | My)', 'TrustedPublisher')
     .option('--scope <scope>', 'Certificate store scope snippet (currentUser | localMachine)', 'currentUser')
+    .option('--hybrid', 'Generate post-quantum hybrid Ed25519 + FIPS 204 ML-DSA-65 (32-byte seed) SFX V4 keypair')
     .action(runCert);
 
   return program;

@@ -1,5 +1,6 @@
 use std::io::{Cursor, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use sha2::{Digest, Sha256};
 use tauri_custom_installer_core::disk::{
     is_dangerous_install_path, normalize_selected_folder, validate_path,
@@ -13,9 +14,9 @@ use tauri_custom_installer_core::certs::{
     parse_certificate_bytes, verify_cert_thumbprint,
 };
 use tauri_custom_installer_core::footer::{
-    read_appended_manifest, read_appended_ui_zip, read_footer_from_path, transform_armor_bytes,
-    verify_section_sha256, write_stripped_uninstaller, SectionReader, TciFooter,
-    ARMOR_SECTION_MANIFEST, ARMOR_SECTION_UI,
+    read_appended_manifest_checked, read_appended_ui_zip, read_footer_from_path,
+    transform_armor_bytes, verify_section_sha256, write_stripped_uninstaller, SectionReader,
+    TciFooter, ARMOR_SECTION_MANIFEST, ARMOR_SECTION_UI,
 };
 use tauri_custom_installer_core::models::AppManifest;
 use tauri_custom_installer_core::models::{InstallManifest, InstallOptions, InstalledFileEntry};
@@ -23,6 +24,8 @@ use tauri_custom_installer_core:: parse_cli_args_from;
 use tauri_custom_installer_core::uninstaller::remove_installed_files_from_dir;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
+
+static DRY_RUN_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn test_path_validation_empty_and_dangerous_deny_list() {
@@ -336,6 +339,7 @@ fn test_cli_args_parsing_nsis_compatible() {
 
 #[test]
 fn test_registry_lifecycle() {
+    let _env_guard = DRY_RUN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use tauri_custom_installer_core::registry::{
         check_existing_installation, register_uninstall_entry, remove_uninstall_entry,
     };
@@ -560,44 +564,43 @@ fn test_sfx_v2_armor_roundtrip_and_authenticode_coexistence() {
     assert!(parsed_footer.is_v2_armored);
     assert_eq!(parsed_footer.payload_size, payload.len() as u64);
 
-    let parsed_manifest = read_appended_manifest(&signed_sfx_path).expect("decrypted manifest");
-    assert_eq!(parsed_manifest.app_name, "ArmoredSecretApp");
-    assert_eq!(parsed_manifest.app_id, "com.example.armored");
-    assert_eq!(parsed_manifest.version, "2.4.0");
-
-    let decrypted_ui = read_appended_ui_zip(&signed_sfx_path)
-        .unwrap()
-        .expect("decrypted ui.zip");
-    assert_eq!(decrypted_ui.as_slice(), ui_plain);
+    // Unsigned V2 packages must be rejected by runtime trust-model policy
+    let manifest_err = read_appended_manifest_checked(&signed_sfx_path).unwrap_err();
+    assert!(manifest_err.starts_with("SECURITY:"), "Unexpected error: {}", manifest_err);
+    let ui_err = read_appended_ui_zip(&signed_sfx_path).unwrap_err();
+    assert!(ui_err.starts_with("SECURITY:"), "Unexpected error: {}", ui_err);
 
     let uninstaller_path = temp_dir.join("uninstall.exe");
-    write_stripped_uninstaller(&signed_sfx_path, &uninstaller_path).unwrap();
+    let strip_err = write_stripped_uninstaller(&signed_sfx_path, &uninstaller_path).unwrap_err();
+    assert!(strip_err.starts_with("SECURITY:"), "Unexpected error: {}", strip_err);
 
-    let uninstall_footer =
-        read_footer_from_path(&uninstaller_path).expect("re-armored uninstaller footer");
-    assert!(uninstall_footer.is_v2_armored);
-    assert_eq!(uninstall_footer.payload_size, 0);
-    assert_eq!(uninstall_footer.payload_sha256, [0u8; 32]);
+    // Direct SHA-256 CTR armor roundtrip still decrypts cleanly
+    let mut ui_dec = ui_armored.clone();
+    transform_armor_bytes(
+        &mut ui_dec,
+        &payload_sha256,
+        &ui_sha256,
+        runtime_size,
+        ARMOR_SECTION_UI,
+    );
+    assert_eq!(ui_dec.as_slice(), ui_plain);
 
-    let uninstall_manifest =
-        read_appended_manifest(&uninstaller_path).expect("re-armored uninstaller manifest");
-    assert_eq!(uninstall_manifest.app_name, "ArmoredSecretApp");
-
-    let uninstall_ui = read_appended_ui_zip(&uninstaller_path)
-        .unwrap()
-        .expect("re-armored uninstaller ui.zip");
-    assert_eq!(uninstall_ui.as_slice(), ui_plain);
-
-    let raw_uninstall = std::fs::read(&uninstaller_path).unwrap();
-    assert!(!raw_uninstall
-        .windows(b"ArmoredSecretApp".len())
-        .any(|w| w == b"ArmoredSecretApp"));
+    let mut manifest_dec = manifest_armored.clone();
+    transform_armor_bytes(
+        &mut manifest_dec,
+        &payload_sha256,
+        &ui_sha256,
+        runtime_size,
+        ARMOR_SECTION_MANIFEST,
+    );
+    assert_eq!(manifest_dec.as_slice(), manifest_json.as_bytes());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
 #[test]
 fn test_certificate_parsing_thumbprint_pinning_and_dry_run_install() {
+    let _env_guard = DRY_RUN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(normalize_allowed_store("root").unwrap(), "Root");
     assert_eq!(
         normalize_allowed_store("TrustedPublisher").unwrap(),

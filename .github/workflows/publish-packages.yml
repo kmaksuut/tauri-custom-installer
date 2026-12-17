@@ -2,53 +2,52 @@ name: Publish to GitHub Packages
 
 on:
   push:
-    branches: [master, main]
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   publish-gpr:
     name: Publish to GitHub Packages (npm.pkg.github.com)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v7
-
-      - name: Sync Repository Description
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api -X PATCH "repos/${{ github.repository }}" \
-            -f description="Tauri Custom Installer with Tauri v2 — Build modern, web-based (React, Svelte, Vue, Solid, Vanilla) custom installers for Tauri v2 using Tauri v2 itself" || true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Node.js for GitHub Packages
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://npm.pkg.github.com'
           scope: '@${{ github.repository_owner }}'
 
-      - name: Install & Build Packages
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+
+      - name: Install (Frozen Lockfile) & Build Packages
         run: |
-          npm install
+          bun install --frozen-lockfile
           npm run build
 
-      - name: Publish Client SDK & CLI to GitHub Packages
+      - name: Publish Client SDK & Root Package to GitHub Packages
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           REPO_URL: https://github.com/${{ github.repository }}.git
         run: |
+          VERSION=$(node -p "require('./package.json').version")
+          OWNER_LOWER=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
+
           node -e '
             const fs = require("fs");
             const owner = process.env.OWNER.toLowerCase();
             const repoUrl = process.env.REPO_URL;
 
-            // 1. Prepare @<owner>/tauri-custom-installer-client
             const clientPkgPath = "packages/client/package.json";
             const clientPkg = JSON.parse(fs.readFileSync(clientPkgPath, "utf8"));
             clientPkg.name = `@${owner}/tauri-custom-installer-client`;
@@ -56,7 +55,6 @@ jobs:
             clientPkg.publishConfig = { registry: "https://npm.pkg.github.com", access: "public" };
             fs.writeFileSync(clientPkgPath, JSON.stringify(clientPkg, null, 2));
 
-            // 2. Prepare @<owner>/tauri-custom-installer (root package)
             const rootPkgPath = "package.json";
             const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, "utf8"));
             rootPkg.name = `@${owner}/tauri-custom-installer`;
@@ -65,5 +63,16 @@ jobs:
             delete rootPkg.workspaces;
             fs.writeFileSync(rootPkgPath, JSON.stringify(rootPkg, null, 2));
           '
-          npm publish ./packages/client --ignore-scripts || true
-          npm publish . --ignore-scripts || true
+
+          publish_if_new() {
+            local dir="$1"
+            local pkg="$2"
+            if npm view "${pkg}@${VERSION}" --registry=https://npm.pkg.github.com version >/dev/null 2>&1; then
+              echo ">>> ${pkg}@${VERSION} already exists on GitHub Packages; skipping."
+              return 0
+            fi
+            npm publish "$dir" --ignore-scripts
+          }
+
+          publish_if_new "./packages/client" "@${OWNER_LOWER}/tauri-custom-installer-client"
+          publish_if_new "." "@${OWNER_LOWER}/tauri-custom-installer"

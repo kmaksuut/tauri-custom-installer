@@ -20,9 +20,16 @@ pub struct ExistingInstall {
 }
 
 pub(crate) fn is_dry_run() -> bool {
-    std::env::var("TCI_DRY_RUN")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("TCI_DRY_RUN")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 fn uninstall_subkey_path(key_name: &str) -> String {

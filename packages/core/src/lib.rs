@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod certs;
 pub mod commands;
 pub mod disk;
@@ -452,10 +454,10 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
                                 .header("Content-Type", guess_mime_type(target_name))
                                 .header(
                                     "Content-Security-Policy",
-                                    "default-src 'self' tci: http://tci.localhost ipc: http://ipc.localhost; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob: tci: http://tci.localhost; media-src 'self' data: blob: tci: http://tci.localhost; font-src 'self' data: tci: http://tci.localhost; style-src 'self' 'unsafe-inline' tci: http://tci.localhost; script-src 'self' 'wasm-unsafe-eval' tci: http://tci.localhost; worker-src 'self' blob: tci: http://tci.localhost; connect-src 'self' data: blob: tci: http://tci.localhost ipc: http://ipc.localhost",
+                                    "default-src 'self' tci: http://tci.localhost ipc: http://ipc.localhost; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: blob: tci: http://tci.localhost; media-src 'self' data: blob: tci: http://tci.localhost; font-src 'self' data: tci: http://tci.localhost; style-src 'self' 'unsafe-inline' tci: http://tci.localhost; script-src 'self' tci: http://tci.localhost; worker-src 'self' blob: tci: http://tci.localhost; connect-src 'self' data: blob: tci: http://tci.localhost ipc: http://ipc.localhost",
                                 )
                                 .body(body)
-                                .unwrap();
+                                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
                         }
                     }
                 }
@@ -464,7 +466,7 @@ pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
             tauri::http::Response::builder()
                 .status(404)
                 .body(b"Not Found".to_vec())
-                .unwrap()
+                .unwrap_or_else(|_| tauri::http::Response::new(b"Not Found".to_vec()))
         })
     } else {
         builder

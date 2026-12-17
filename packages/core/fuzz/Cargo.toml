@@ -1,0 +1,40 @@
+[package]
+name = "tauri-custom-installer-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tauri-custom-installer-core = { path = ".." }
+
+[[bin]]
+name = "fuzz_footer_and_sigblock"
+path = "fuzz_targets/fuzz_footer_and_sigblock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_path_sanitizer"
+path = "fuzz_targets/fuzz_path_sanitizer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cert_parser"
+path = "fuzz_targets/fuzz_cert_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_extractor"
+path = "fuzz_targets/fuzz_archive_extractor.rs"
+test = false
+doc = false
+bench = false

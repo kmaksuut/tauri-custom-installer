@@ -3,13 +3,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
 import { tryExecOutput } from '../utils/exec';
-import { generateEd25519Keypair, inspectSfxExecutable } from '../utils/sfx';
+import {
+  generateEd25519Keypair,
+  generateHybridKeypair,
+  inspectRuntimePinnedPubkey,
+  inspectSfxExecutable,
+} from '../utils/sfx';
 
 export interface CertCommandOptions {
   outDir?: string;
   subject?: string;
   store?: string;
   scope?: string;
+  hybrid?: boolean;
 }
 
 export interface ParsedCertInfo {
@@ -256,9 +262,52 @@ export async function runCert(
   if (mode === 'keygen') {
     const outDir = path.resolve(process.cwd(), options.outDir || './certs');
     fs.mkdirSync(outDir, { recursive: true });
-    const kp = generateEd25519Keypair();
     const keyPath = path.join(outDir, 'tci-signing.key.pem');
     const pubPath = path.join(outDir, 'tci-signing.pub.hex');
+
+    if (options.hybrid) {
+      const kp = generateHybridKeypair();
+      const pqSeedPath = path.join(outDir, 'tci-signing-mldsa65.seed.hex');
+      const pqPubShaPath = path.join(outDir, 'tci-signing-mldsa65.pub.sha256');
+      fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
+      // Store ONLY the 32-byte (64-hex) FIPS 204 ML-DSA-65 seed, never the 4 KB expanded key
+      fs.writeFileSync(pqSeedPath, `${kp.mlDsa65SeedHex}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(pqPubShaPath, `${kp.mlDsa65PublicKeySha256Hex}\n`, 'utf8');
+
+      console.log(
+        pc.green('\n✔ Hybrid Ed25519 + FIPS 204 ML-DSA-65 SFX V4 signing keys generated:\n')
+      );
+      console.log(`  Ed25519 Private Key (.pem):    ${pc.yellow(keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
+      console.log(`  Ed25519 Public Key (.hex):     ${pc.cyan(pubPath)}`);
+      console.log(`  ML-DSA-65 Seed (32B .hex):     ${pc.yellow(pqSeedPath)} ${pc.gray('(do NOT commit to git!)')}`);
+      console.log(`  ML-DSA-65 Pub SHA-256 (.sha256): ${pc.cyan(pqPubShaPath)}`);
+      console.log(`  Ed25519 Pubkey Hex:            ${pc.white(kp.publicKeyHex)}`);
+      console.log(`  ML-DSA-65 Pubkey SHA-256:      ${pc.white(kp.mlDsa65PublicKeySha256Hex)}`);
+      console.log(pc.cyan('\nRuntime pinning & build configuration:\n'));
+      console.log(`  TCI_TRUSTED_PUBKEY_HEX=${kp.publicKeyHex}`);
+      console.log(`  TCI_TRUSTED_PQ_PUBKEY_SHA256=${kp.mlDsa65PublicKeySha256Hex}`);
+      console.log(`  TCI_REQUIRE_HYBRID=1`);
+      console.log(
+        JSON.stringify(
+          {
+            sign: {
+              ed25519PrivateKeyPath: path.relative(process.cwd(), keyPath).replace(/\\/g, '/'),
+              ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
+              ed25519PublicKeyHex: kp.publicKeyHex,
+              mlDsa65SeedPath: path.relative(process.cwd(), pqSeedPath).replace(/\\/g, '/'),
+              mlDsa65SeedEnv: 'TCI_SIGNING_MLDSA65_SEED',
+              mlDsa65PublicKeySha256: kp.mlDsa65PublicKeySha256Hex,
+            },
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    const kp = generateEd25519Keypair();
     fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
     fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
 
@@ -311,18 +360,41 @@ export async function runCert(
     }
 
     const info = inspectSfxExecutable(absTarget);
+    let pinInfo: ReturnType<typeof inspectRuntimePinnedPubkey> | undefined;
+    try {
+      pinInfo = inspectRuntimePinnedPubkey(absTarget);
+    } catch (err) {
+      console.error(pc.red(`❌ Runtime pin inspection failed: ${err instanceof Error ? err.message : String(err)}`));
+      process.exit(1);
+    }
+
     console.log(pc.cyan(`\n🔐 Inspecting SFX & Signature Layout: ${absTarget}\n`));
     console.log(`  File Size:            ${info.fileSizeBytes} bytes`);
+    if (pinInfo?.hasPinMarker) {
+      console.log(
+        `  Runtime Pin Marker:   ${
+          pinInfo.isPinned && pinInfo.hasPqPin
+            ? pc.green(
+                `PINNED HYBRID (Ed25519=${pinInfo.pinnedPubkeyHex}, ML-DSA-65 SHA-256=${pinInfo.pinnedPqPubkeySha256Hex})`
+              )
+            : pinInfo.isPinned
+              ? pc.green(`PINNED (${pinInfo.pinnedPubkeyHex})`)
+              : pc.yellow('UNPINNED (debug stub)')
+        }`
+      );
+    } else {
+      console.log(`  Runtime Pin Marker:   ${pc.yellow('NOT PRESENT')}`);
+    }
     console.log(
       `  TCI SFX Footer:       ${
         info.hasFooter
-          ? pc.green(
-              info.isV3Signed
-                ? 'VALID (V3 Ed25519 Signed + Armored)'
-                : info.isV2Armored
-                  ? 'VALID (V2 Armored)'
-                  : 'VALID (V1)'
-            )
+          ? info.isV4HybridSigned
+            ? pc.green('VALID (V4 Hybrid Ed25519 + FIPS 204 ML-DSA-65 Signed + Armored)')
+            : info.isV3Signed
+              ? pc.green('VALID (V3 Ed25519 Signed + Armored)')
+              : info.isV2Armored
+                ? pc.red('REJECTED (Unsigned V2 Armored; SFX V3/V4 required)')
+                : pc.red('REJECTED (Unsigned V1; SFX V3/V4 required)')
           : pc.red('NOT FOUND')
       }`
     );
@@ -330,10 +402,17 @@ export async function runCert(
       console.log(`  Format Version:       V${info.formatVersion}`);
       console.log(`  Footer Offset:        ${info.footerOffset}`);
       console.log(`  Authenticode Trailer: ${info.hasAuthenticodeTrailer ? pc.green('PRESENT (coexistence valid)') : pc.yellow('Not detected (unsigned)')}`);
-      if (info.isV3Signed) {
+      if (info.isV4HybridSigned || info.isV3Signed) {
         console.log(
-          `  Ed25519 Signature:    ${info.signatureValid ? pc.green('VALID') : pc.red('INVALID')}`
+          `  Ed25519 Signature:    ${(info.ed25519SignatureValid ?? info.signatureValid) ? pc.green('VALID') : pc.red('INVALID')}`
         );
+        if (info.isV4HybridSigned) {
+          console.log(
+            `  ML-DSA-65 Signature:  ${info.mlDsa65SignatureValid ? pc.green('VALID') : pc.red('INVALID')}`
+          );
+          console.log(`  ML-DSA-65 Pub SHA256: ${info.mlDsa65PubkeySha256Hex}`);
+          console.log(`  Sigblock Size:        ${info.sigblockSize} bytes`);
+        }
         console.log(
           `  Runtime SHA-256:      ${info.runtimeDigestValid ? pc.green('MATCH') : pc.red('MISMATCH')} (${info.runtimeSha256Hex})`
         );
@@ -342,7 +421,7 @@ export async function runCert(
       }
       console.log(`  Payload SHA-256:      ${info.payloadSha256Hex}`);
       console.log(`  UI Archive SHA-256:   ${info.uiSha256Hex}`);
-      if (info.isV3Signed && !info.signatureValid) {
+      if ((!info.isV3Signed && !info.isV4HybridSigned) || !info.signatureValid) {
         process.exit(1);
       }
     } else {

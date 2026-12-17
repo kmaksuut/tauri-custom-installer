@@ -5,6 +5,33 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-17
+
+### Added
+- **Post-Quantum Hybrid SFX V4 (`TCI_SFX_V4` — Ed25519 + FIPS 204 ML-DSA-65)**:
+  - Added fixed 216-byte `TCI_SFX_V4` footer alongside a canonical bounded `TCI_SIG4` TLV signature block (`<= 16 KB`) carrying both `SIG_ALG_ED25519 (1)` and `SIG_ALG_ML_DSA_65 (2)` entries (`ml-dsa 0.1.3` pure Rust in `packages/core`, `@noble/post-quantum 0.8.0` in `@tauri-custom-installer/cli`).
+  - Both algorithms sign canonical `TCI_SFX_V4_SETUP` / `TCI_SFX_V4_UNINST` transcripts binding all section offsets/sizes, all 4 SHA-256 digests (`runtime`, `ui`, `payload`, `manifest`), and both public keys with strict **AND** semantics (verification fails if either signature is invalid or missing).
+  - Upgraded `packages/core/build.rs` and `packages/cli/src/utils/sfx.ts` to emit a 97-byte `TCI_RUNTIME_PIN_RECORD` (`TCI_RTPIN_V2`) embedding `TCI_TRUSTED_PUBKEY_HEX`, `TCI_TRUSTED_PQ_PUBKEY_SHA256` (32-byte SHA-256 pin of the 1952-byte ML-DSA-65 public key), and `TCI_REQUIRE_HYBRID=1` downgrade protection (rejecting V1, V2, and classical-only V3 binaries when hybrid V4 is pinned).
+  - Added `tci cert keygen --hybrid` storing ONLY the 32-byte ML-DSA-65 seed (`tci-signing-mldsa65.seed.hex`) and 32-byte pubkey digest (`tci-signing-mldsa65.pub.sha256`), plus automatic V4 Hybrid upgrading in `tci build` when an ML-DSA-65 seed is configured.
+  - Updated `write_stripped_uninstaller` to preserve both Ed25519 and ML-DSA-65 uninstaller signatures, and added deterministic FIPS 204 ML-DSA-65 cross-implementation KAT + negative tamper/downgrade tests.
+- **`cargo-fuzz` Fuzzing Suite**: Added excluded fuzzing workspace at `packages/core/fuzz/` with 4 targets (`fuzz_footer_and_sigblock`, `fuzz_path_sanitizer`, `fuzz_cert_parser`, `fuzz_archive_extractor`).
+
+### Changed (Breaking Security Hardening)
+- **Mandatory Release Ed25519 Signing & Unconditional V1/V2 Rejection**:
+  - `packages/core/build.rs` fails closed on release builds missing a valid `TCI_TRUSTED_PUBKEY_HEX`, and `packages/core/src/footer.rs` (`enforce_footer_policy`) unconditionally rejects unsigned V1/V2 packages in both debug and release builds.
+  - Removed `--allow-unpinned` from `tci build`; release builds require an Ed25519 signing key (`sign.ed25519PrivateKeyPath` or `TCI_SIGNING_PRIVATE_KEY`) and enforce `TCI_RUNTIME_PATH` publisher pin verification via `verifyRuntimeBinaryPin`.
+- **Unified LIFO Transaction Rollback (`InstallTransaction`)**: Pre-install hooks, staged archive extraction, shortcuts, registry mutations, certificates, uninstaller creation, and post-install hooks execute inside one LIFO `InstallTransaction`, backing up pre-existing overwritten files and restoring them cleanly on error or drop.
+- **Unsafe Process API Removal**: Removed legacy unscoped `kill_processes` and deprecated/routed `close_running_app_processes` strictly through directory-verified `close_running_app_processes_strict`.
+- **Zero-Vulnerability Pure-Node ZIP & Rust Dependency Unification**:
+  - Replaced `archiver` with a zero-dependency O(1)-memory streaming PKZIP DEFLATE writer (`packages/cli/src/utils/archiver.ts`) and bumped starter template `vite` to `^6.4.6` (0 vulnerabilities in `bun audit --audit-level=moderate`; minimum Node.js `>= 20.19.0`).
+  - Unified `packages/core/Cargo.toml` on `sha2 = "0.11"` and `windows-sys = "0.61"`.
+
+### Security
+- **Debug-Only `TCI_DRY_RUN` Isolation**: Gated `registry::is_dry_run()` behind `#[cfg(debug_assertions)]` so release installers can never skip elevation or redirect writes to `tci-sandbox`.
+- **`.tci` Archive Poisoning & Vendor Registry Hook Hardening**: `sanitize_archive_entry_path` rejects `.tci-backup`, `.tci-tx-backup`, and `.tci/*` metadata paths (allowing only staged `.tci/certs/<file>`); `is_allowed_hook_registry_key` enforces a vendor-namespace allow-list blocking `Microsoft`, `Classes\*\shell\open\command`, `Policies`, `Clients`, `Wow6432Node` root, `ODBC`, `Khronos`, and `tci-sandbox`.
+- **Zero Production Unwraps, Narrowed CSP & Capabilities**: Enforced `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` in `packages/core/src/lib.rs`, removed `'wasm-unsafe-eval'` from runtime/template CSPs, and narrowed Tauri capabilities from `core:default` to explicit `core:event:allow-listen` / `allow-unlisten` and `core:window` permissions.
+- **Key Hygiene, Package Hygiene & CI/CD OIDC Hardening**: Added `validatePrivateKeyFileHygiene` (rejecting symlinks, non-files, and git-tracked signing secrets) + PFX `/p` CLI warning (`sign.command` / `certificateThumbprint` recommended); excluded AI docs, `fuzz/`, and `*.seed.hex` from npm tarballs; pinned all GitHub Actions to commit SHAs, scoped permissions per job, removed `NPM_TOKEN` in favor of OIDC Trusted Publishing, added `actions/attest-build-provenance`, and enforced `--frozen-lockfile` without `|| true`.
+
 ## [0.3.4] - 2026-12-07
 
 ### Added

@@ -105,7 +105,7 @@ function getCliPackageVersion() {
     catch {
         // ignore
     }
-    return '0.3.3';
+    return '0.4.0';
 }
 function findDirUpwards(startDir, subPath) {
     let curr = node_path_1.default.resolve(startDir);
@@ -146,6 +146,7 @@ function ensureProjectGitignore(cwd) {
         '*.p12',
         '*.key',
         '*.key.pem',
+        '*.seed.hex',
     ]) {
         if (!gi.includes(entry)) {
             additions.push(entry);

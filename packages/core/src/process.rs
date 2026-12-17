@@ -222,7 +222,8 @@ pub fn close_running_app_processes_strict(
 
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, INVALID_HANDLE_VALUE, LPARAM};
+        use windows_sys::core::BOOL;
+        use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
@@ -350,6 +351,7 @@ pub fn close_running_app_processes_strict(
 }
 
 /// Closes processes matching `executable_name`; if `install_dir` is `None`, refuses to kill blindly.
+#[deprecated(note = "Use close_running_app_processes_strict with a verified install_dir")]
 pub fn close_running_app_processes(
     executable_name: &str,
     install_dir: Option<&Path>,
@@ -361,60 +363,4 @@ pub fn close_running_app_processes(
         );
     };
     close_running_app_processes_strict(executable_name, dir)
-}
-
-pub fn kill_processes(pids: &[u32]) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
-        };
-
-        let current_pid = std::process::id();
-
-        unsafe extern "system" fn close_windows_for_pid(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let target_pid = lparam as u32;
-            let mut win_pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut win_pid);
-            if win_pid == target_pid {
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
-            1
-        }
-
-        unsafe {
-            // 1. Graceful WM_CLOSE broadcast to matching PIDs
-            for &pid in pids {
-                if pid == 0 || pid == current_pid {
-                    continue;
-                }
-                let _ = EnumWindows(Some(close_windows_for_pid), pid as isize);
-            }
-
-            std::thread::sleep(std::time::Duration::from_millis(400));
-
-            // 2. Terminate any remaining processes
-            for &pid in pids {
-                if pid == 0 || pid == current_pid {
-                    continue;
-                }
-                let h_proc = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if !h_proc.is_null() {
-                    let _ = TerminateProcess(h_proc, 1);
-                    CloseHandle(h_proc);
-                }
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = pids;
-    }
-
-    Ok(())
 }

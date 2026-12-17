@@ -45,6 +45,7 @@ certs/
 *.p12
 *.key
 *.key.pem
+*.seed.hex
 
 # Environment variables
 .env

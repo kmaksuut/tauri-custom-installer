@@ -1,31 +1,47 @@
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, Mutex};
 use ed25519_dalek::{Signer, SigningKey};
+use ml_dsa::{Keypair, MlDsa65, SigningKey as MlDsaSigningKey};
 use sha2::{Digest, Sha256};
 use tauri_custom_installer_core::certs::{
     install_certificate_file_with_policy, verify_cert_thumbprint,
 };
-use tauri_custom_installer_core::commands::{run_declarative_hooks, validate_external_url};
+use tauri_custom_installer_core::commands::{
+    is_allowed_hook_registry_key, run_declarative_hooks, run_declarative_hooks_in_tx,
+    validate_external_url,
+};
 use tauri_custom_installer_core::extractor::{
-    extract_payload_staged, sanitize_archive_entry_path, write_install_manifest,
+    check_extraction_limits, extract_payload_staged, request_cancel,
+    sanitize_archive_entry_path, write_install_manifest,
 };
 use tauri_custom_installer_core::footer::{
-    build_v3_signing_message, enforce_footer_policy, read_appended_manifest_checked,
-    read_appended_ui_zip, read_footer_from_path, transform_armor_v3_bytes,
-    validate_footer_bounds, verify_v3_footer, write_stripped_uninstaller, TciFooter,
-    ARMOR_SECTION_MANIFEST, ARMOR_SECTION_UI, SFX_V3_DOMAIN_SETUP, SFX_V3_DOMAIN_UNINSTALLER,
-    TCI_FOOTER_SIZE_V3,
+    build_v3_signing_message, build_v4_signing_message, encode_v4_sigblock, enforce_footer_policy,
+    enforce_footer_policy_with_hybrid, inspect_runtime_pin_bytes, parse_v4_sigblock,
+    read_appended_manifest_checked, read_appended_ui_zip, read_footer_from_path,
+    transform_armor_v3_bytes, validate_footer_bounds, verify_v3_footer, verify_v4_footer,
+    write_stripped_uninstaller, TciFooter, V4SigEntry, ARMOR_SECTION_MANIFEST, ARMOR_SECTION_UI,
+    MAX_SIGBLOCK_BYTES, ML_DSA_65_PUBKEY_BYTES, ML_DSA_65_SIG_BYTES, SFX_V3_DOMAIN_SETUP,
+    SFX_V3_DOMAIN_UNINSTALLER, SFX_V4_DOMAIN_SETUP, SFX_V4_DOMAIN_UNINSTALLER, SIG_ALG_ED25519,
+    SIG_ALG_ML_DSA_65, TCI_FOOTER_SIZE_V3, TCI_FOOTER_SIZE_V4, TCI_RUNTIME_PIN_RECORD,
+    TCI_RUNTIME_PIN_RECORD_SIZE,
 };
 use tauri_custom_installer_core::models::{
     HookAction, HookErrorPolicy, InstallManifest, UninstallOptions,
 };
-use tauri_custom_installer_core::process::check_running_process_in_dir;
-use tauri_custom_installer_core::safe_fs::{
-    create_restricted_directory, lock_verified_executable, safe_create_dir_all, safe_create_file,
-    safe_open_read, safe_remove_file, verify_path_contained_no_reparse,
+use tauri_custom_installer_core::process::{
+    check_running_process_in_dir, close_running_app_processes_strict,
 };
+use tauri_custom_installer_core::safe_fs::{
+    atomic_write_file, create_restricted_directory, has_reparse_ancestor, is_reparse_point,
+    lock_verified_executable, safe_create_dir_all, safe_create_file, safe_open_read,
+    safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
+};
+use tauri_custom_installer_core::transaction::InstallTransaction;
 use tauri_custom_installer_core::uninstaller::resolve_authoritative_uninstall_dir;
+
+static DRY_RUN_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir(PathBuf);
 
@@ -134,6 +150,8 @@ fn build_signed_v3_test_exe(out_path: &Path, signing_key: &SigningKey) -> (Vec<u
         payload_size,
         manifest_offset,
         manifest_size,
+        sigblock_offset: 0,
+        sigblock_size: 0,
         payload_sha256: payload_sha,
         ui_sha256: ui_sha,
         manifest_sha256: manifest_sha,
@@ -499,7 +517,12 @@ fn external_url_validation_rejects_non_http_and_injection_chars() {
 }
 
 #[test]
-fn footer_policy_rejects_v1_v2_when_pinned_v3_required() {
+fn footer_policy_unconditionally_rejects_v1_v2_and_accepts_v3() {
+    let v1 = TciFooter {
+        format_version: 1,
+        is_v2_armored: false,
+        ..Default::default()
+    };
     let v2 = TciFooter {
         format_version: 2,
         is_v2_armored: true,
@@ -509,9 +532,12 @@ fn footer_policy_rejects_v1_v2_when_pinned_v3_required() {
         format_version: 3,
         ..Default::default()
     };
+    assert!(enforce_footer_policy(&v1, true).is_err());
+    assert!(enforce_footer_policy(&v1, false).is_err());
     assert!(enforce_footer_policy(&v2, true).is_err());
-    assert!(enforce_footer_policy(&v2, false).is_ok());
+    assert!(enforce_footer_policy(&v2, false).is_err());
     assert!(enforce_footer_policy(&v3, true).is_ok());
+    assert!(enforce_footer_policy(&v3, false).is_ok());
 }
 
 #[test]
@@ -555,4 +581,829 @@ fn safe_fs_handle_primitives_and_copy_hook_enforce_containment() {
         fs::read(root.join("copied").join("dst.txt")).unwrap(),
         b"HANDLE_VERIFIED_DATA"
     );
+}
+
+#[test]
+fn archive_parser_rejects_malformed_bombs_symlinks_and_traversal_in_real_archives() {
+    let dir = TempDir::new("tci-archive-parser");
+
+    // 1. Empty / truncated / corrupted payloads
+    assert!(extract_payload_staged(Cursor::new(Vec::<u8>::new()), &dir.path().join("e1"), None, |_| {}).is_err());
+    assert!(extract_payload_staged(Cursor::new(vec![1u8, 2, 3]), &dir.path().join("e2"), None, |_| {}).is_err());
+    assert!(extract_payload_staged(
+        Cursor::new(vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x01, 0x02]),
+        &dir.path().join("e3"),
+        None,
+        |_| {},
+    )
+    .is_err());
+    assert!(extract_payload_staged(Cursor::new(b"PK_BAD_ZIP_BYTES".to_vec()), &dir.path().join("e4"), None, |_| {}).is_err());
+
+    // 2. Bomb limits
+    assert!(check_extraction_limits(0, 0, 50_001).is_err());
+    assert!(check_extraction_limits(4 * 1024 * 1024 * 1024 + 1, 0, 1).is_err());
+    assert!(check_extraction_limits(1, 16 * 1024 * 1024 * 1024 + 1, 1).is_err());
+    assert!(check_extraction_limits(1024, 1024, 1).is_ok());
+
+    // 3. Real tar.zst containing symlink, hardlink, traversal, reserved Windows name, and a safe file
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+
+        let mut sym = tar::Header::new_gnu();
+        sym.set_entry_type(tar::EntryType::Symlink);
+        sym.set_size(0);
+        sym.set_mode(0o777);
+        sym.set_link_name("..\\outside.txt").unwrap();
+        sym.set_cksum();
+        builder.append_data(&mut sym, "bad_symlink", &[][..]).unwrap();
+
+        let mut hard = tar::Header::new_gnu();
+        hard.set_entry_type(tar::EntryType::Link);
+        hard.set_size(0);
+        hard.set_mode(0o644);
+        hard.set_link_name("good.txt").unwrap();
+        hard.set_cksum();
+        builder.append_data(&mut hard, "bad_hardlink", &[][..]).unwrap();
+
+        for bad_name in ["../escape.txt", "sub/../../escape2.txt", "CON", "NUL.txt", "ads.txt:stream"] {
+            let payload = b"MALICIOUS";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            let _ = builder.append_data(&mut h, bad_name, &payload[..]);
+        }
+
+        let ok_data = b"SAFE_TAR_CONTENT";
+        let mut h_ok = tar::Header::new_gnu();
+        h_ok.set_size(ok_data.len() as u64);
+        h_ok.set_mode(0o644);
+        h_ok.set_cksum();
+        builder.append_data(&mut h_ok, "bin/good.txt", &ok_data[..]).unwrap();
+        builder.finish().unwrap();
+    }
+    let zst_bytes = zstd::stream::encode_all(Cursor::new(tar_bytes), 3).unwrap();
+    let tar_target = dir.path().join("tar_target");
+    let staged_tar = extract_payload_staged(Cursor::new(zst_bytes), &tar_target, None, |_| {}).unwrap();
+    assert_eq!(staged_tar.report.files.len(), 1);
+    assert!(tar_target.join("bin/good.txt").exists());
+    assert!(!tar_target.join("bad_symlink").exists());
+    assert!(!tar_target.join("bad_hardlink").exists());
+    assert!(!dir.path().join("escape.txt").exists());
+    assert!(!dir.path().join("escape2.txt").exists());
+    staged_tar.commit();
+
+    // 4. Real tar.zst rollback restores overwritten existing file and deletes newly added files
+    let zst_rollback_target = dir.path().join("tar_rollback");
+    fs::create_dir_all(&zst_rollback_target).unwrap();
+    fs::write(zst_rollback_target.join("config.txt"), b"ORIGINAL_CONFIG").unwrap();
+    let mut tar_rb = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_rb);
+        let new_cfg = b"OVERWRITTEN_CONFIG";
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(new_cfg.len() as u64);
+        h1.set_mode(0o644);
+        h1.set_cksum();
+        builder.append_data(&mut h1, "config.txt", &new_cfg[..]).unwrap();
+
+        let extra = b"EXTRA_FILE";
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(extra.len() as u64);
+        h2.set_mode(0o644);
+        h2.set_cksum();
+        builder.append_data(&mut h2, "nested/extra.bin", &extra[..]).unwrap();
+        builder.finish().unwrap();
+    }
+    let zst_rb = zstd::stream::encode_all(Cursor::new(tar_rb), 3).unwrap();
+    let staged_rb = extract_payload_staged(Cursor::new(zst_rb), &zst_rollback_target, None, |_| {}).unwrap();
+    assert_eq!(fs::read(zst_rollback_target.join("config.txt")).unwrap(), b"OVERWRITTEN_CONFIG");
+    staged_rb.rollback();
+    assert_eq!(fs::read(zst_rollback_target.join("config.txt")).unwrap(), b"ORIGINAL_CONFIG");
+    assert!(!zst_rollback_target.join("nested").exists());
+
+    // 5. Mid-extraction cancellation rolls back cleanly
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("first.txt", opts).unwrap();
+        zw.write_all(b"FIRST").unwrap();
+        zw.start_file("second.txt", opts).unwrap();
+        zw.write_all(b"SECOND").unwrap();
+        zw.finish().unwrap();
+    }
+    let cancel_target = dir.path().join("cancel_target");
+    fs::create_dir_all(&cancel_target).unwrap();
+    fs::write(cancel_target.join("first.txt"), b"KEEP_ME").unwrap();
+    let cancel_res = extract_payload_staged(Cursor::new(zip_buf), &cancel_target, None, |prog| {
+        if prog.stage == "extracting" {
+            request_cancel();
+        }
+    });
+    assert!(cancel_res.is_err());
+    assert_eq!(fs::read(cancel_target.join("first.txt")).unwrap(), b"KEEP_ME");
+    assert!(!cancel_target.join("second.txt").exists());
+}
+
+#[test]
+fn footer_v3_verification_rejects_forgeries_and_inspects_runtime_pin_records() {
+    let dir = TempDir::new("tci-footer-deep");
+    let exe_path = dir.path().join("Setup.exe");
+    let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+    let (original, pubkey) = build_signed_v3_test_exe(&exe_path, &signing_key);
+
+    // Authenticode trailer + decoy V1/V3 magic inside trailer must still locate valid V3 footer
+    {
+        let signed_path = dir.path().join("Setup-authenticode.exe");
+        let mut with_trailer = original.clone();
+        with_trailer.extend_from_slice(&[0x30, 0x82, 0x01, 0x00]);
+        with_trailer.extend_from_slice(b"TCI_SFX_V3\0\x03\xfe\x20\x26\0");
+        with_trailer.extend_from_slice(&[0xaa; 64]);
+        fs::write(&signed_path, &with_trailer).unwrap();
+
+        let f = read_footer_from_path(&signed_path).expect("Must skip decoy magic and find valid V3 footer");
+        assert_eq!(f.format_version, 3);
+        assert!(verify_v3_footer(&signed_path, &f, Some(&pubkey)).is_ok());
+        assert!(read_appended_manifest_checked(&signed_path).unwrap().is_some());
+        assert!(read_appended_ui_zip(&signed_path).unwrap().is_some());
+    }
+
+    let valid_footer = read_footer_from_path(&exe_path).unwrap();
+
+    // All-zero pubkey rejected
+    let zero_key_footer = TciFooter { ed25519_pubkey: [0u8; 32], ..valid_footer };
+    assert!(verify_v3_footer(&exe_path, &zero_key_footer, None).is_err());
+
+    // Swapped setup_signature vs uninstaller_signature rejected (domain separation)
+    let swapped_sig_footer = TciFooter {
+        setup_signature: valid_footer.uninstaller_signature,
+        ..valid_footer
+    };
+    assert!(verify_v3_footer(&exe_path, &swapped_sig_footer, Some(&pubkey)).is_err());
+
+    // Truncated runtime stub rejected
+    let trunc_path = dir.path().join("Truncated.exe");
+    fs::write(&trunc_path, &original[..10]).unwrap();
+    assert!(verify_v3_footer(&trunc_path, &valid_footer, Some(&pubkey)).is_err());
+
+    // Runtime pin inspection: compiled binary's own TCI_RUNTIME_PIN_RECORD + conflicting marker check
+    let self_info = inspect_runtime_pin_bytes(&TCI_RUNTIME_PIN_RECORD).unwrap();
+    assert!(self_info.has_pin_marker);
+    assert!(!inspect_runtime_pin_bytes(b"NO_PIN_MARKER_HERE").unwrap().has_pin_marker);
+
+    let mut rec1 = [0u8; TCI_RUNTIME_PIN_RECORD_SIZE];
+    rec1[0..16].copy_from_slice(b"TCI_RTPIN_V2\0\x02\xfe\x26");
+    rec1[16] = 0x0f;
+    rec1[17..49].copy_from_slice(&[0x42u8; 32]);
+    rec1[49..81].copy_from_slice(&[0x99u8; 32]);
+    rec1[81..97].copy_from_slice(b"\x26\xfe\x02\0END_TCI_PIN2");
+
+    let info1 = inspect_runtime_pin_bytes(&rec1).unwrap();
+    assert!(info1.has_pin_marker);
+    assert!(info1.is_pinned);
+    assert!(info1.requires_pinned_v3);
+    assert_eq!(info1.pubkey, Some([0x42u8; 32]));
+    assert!(info1.has_pq_pin);
+    assert!(info1.requires_hybrid_v4);
+    assert_eq!(info1.pq_pubkey_sha256, Some([0x99u8; 32]));
+
+    let mut rec2 = rec1;
+    rec2[17] = 0x43;
+    let mut conflicting = Vec::new();
+    conflicting.extend_from_slice(&rec1);
+    conflicting.extend_from_slice(&rec2);
+    assert!(inspect_runtime_pin_bytes(&conflicting).is_err());
+}
+
+#[cfg(target_os = "windows")]
+fn create_ntfs_junction(link_path: &Path, target_path: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &link_path.to_string_lossy(),
+            &target_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("Failed running mklink /J: {}", e))?;
+    if !status.status.success() {
+        return Err(format!(
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn safe_fs_blocks_ntfs_junction_escapes_and_concurrent_races() {
+    let dir = TempDir::new("tci-fs-races");
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let victim_outside = outside.join("victim.txt");
+    fs::write(&victim_outside, b"DO_NOT_TOUCH").unwrap();
+
+    let junction = root.join("junc");
+    create_ntfs_junction(&junction, &outside).expect("create NTFS junction");
+
+    // 1. Reparse / junction detection across all safe_fs primitives & extractor
+    assert!(is_reparse_point(&junction));
+    assert!(has_reparse_ancestor(&root, &junction.join("victim.txt")));
+    assert!(verify_path_contained_no_reparse(&root, &junction).is_err());
+    assert!(verify_path_contained_no_reparse(&root, &junction.join("victim.txt")).is_err());
+    assert!(safe_create_dir_all(&root, &junction.join("nested")).is_err());
+    assert!(safe_create_file(&root, &junction.join("planted.txt")).is_err());
+    assert!(safe_open_read(&root, &junction.join("victim.txt")).is_err());
+    assert!(safe_remove_file(&root, &junction.join("victim.txt")).is_err());
+    assert!(safe_remove_empty_dir(&root, &junction).is_err());
+    assert!(lock_verified_executable(&root, &junction.join("victim.txt")).is_err());
+    assert!(extract_payload_staged(Cursor::new(Vec::<u8>::new()), &junction, None, |_| {}).is_err());
+
+    // Archive extracting into junction path must fail and never touch `outside`
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("junc/victim.txt", opts).unwrap();
+        zw.write_all(b"PWNED").unwrap();
+        zw.finish().unwrap();
+    }
+    assert!(extract_payload_staged(Cursor::new(zip_buf), &root, None, |_| {}).is_err());
+    assert_eq!(fs::read(&victim_outside).unwrap(), b"DO_NOT_TOUCH");
+    assert!(!outside.join("planted.txt").exists());
+
+    // 2. Concurrent create_restricted_directory race: exactly 1 winner out of 8 threads
+    let race_dir = dir.path().join("restricted_race");
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let b = Arc::clone(&barrier);
+        let p = race_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            create_restricted_directory(&p, false).is_ok()
+        }));
+    }
+    let winners: usize = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|&ok| ok)
+        .count();
+    assert_eq!(winners, 1, "Exactly one thread must win create_restricted_directory");
+
+    // 3. Concurrent atomic_write_file stress test: readers must never observe torn/partial writes
+    let atomic_target = root.join("atomic.bin");
+    atomic_write_file(&atomic_target, &vec![0x11u8; 16384]).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writer_handles = Vec::new();
+    for tid in 0..4u8 {
+        let p = atomic_target.clone();
+        let s = Arc::clone(&stop);
+        writer_handles.push(std::thread::spawn(move || {
+            let payload = vec![0x20u8 + tid; 16384];
+            for _ in 0..25 {
+                if s.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let _ = atomic_write_file(&p, &payload);
+            }
+        }));
+    }
+    for _ in 0..60 {
+        if let Ok(bytes) = fs::read(&atomic_target) {
+            assert_eq!(bytes.len(), 16384);
+            let first = bytes[0];
+            assert!(bytes.iter().all(|&b| b == first), "Observed torn atomic_write_file read");
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in writer_handles {
+        h.join().unwrap();
+    }
+
+    // 4. Concurrent junction-swap race while safe_create_file / safe_remove_file run
+    let swap_root = dir.path().join("swap_root");
+    let swap_outside = dir.path().join("swap_outside");
+    fs::create_dir_all(&swap_root).unwrap();
+    fs::create_dir_all(&swap_outside).unwrap();
+    fs::write(swap_outside.join("keep.txt"), b"SAFE").unwrap();
+    let swap_sub = swap_root.join("sub");
+    fs::create_dir_all(&swap_sub).unwrap();
+
+    let race_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s_sub = swap_sub.clone();
+    let s_out = swap_outside.clone();
+    let r_stop = Arc::clone(&race_stop);
+    let swapper = std::thread::spawn(move || {
+        for i in 0..40 {
+            if r_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let _ = fs::remove_dir(&s_sub);
+            if i % 2 == 0 {
+                let _ = create_ntfs_junction(&s_sub, &s_out);
+            } else {
+                let _ = fs::create_dir(&s_sub);
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    for _ in 0..80 {
+        let _ = safe_create_file(&swap_root, &swap_sub.join("race.txt"));
+        let _ = safe_remove_file(&swap_root, &swap_sub.join("keep.txt"));
+    }
+    race_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    swapper.join().unwrap();
+    assert_eq!(fs::read(swap_outside.join("keep.txt")).unwrap(), b"SAFE");
+    assert!(!swap_outside.join("race.txt").exists());
+}
+
+#[test]
+fn unified_transaction_rolls_back_hooks_backups_registry_and_drop() {
+    let _dry_guard = DRY_RUN_ENV_LOCK.lock().unwrap();
+    let prev_dry = std::env::var_os("TCI_DRY_RUN");
+    std::env::set_var("TCI_DRY_RUN", "1");
+
+    let dir = TempDir::new("tci-unified-tx");
+    let target = dir.path().join("AppRoot");
+    fs::create_dir_all(&target).unwrap();
+
+    // Pre-existing files that will be modified across pre_install -> extraction -> post_install
+    fs::write(target.join("shared.txt"), b"V1_ORIGINAL").unwrap();
+    fs::write(target.join("pre_src.txt"), b"PRE_CONTENT").unwrap();
+    fs::write(target.join("post_src.txt"), b"POST_CONTENT").unwrap();
+    fs::write(target.join("uninstall.exe"), b"OLD_UNINST").unwrap();
+
+    #[cfg(target_os = "windows")]
+    let reg_subkey_existing = format!(r"Software\TciTxTestExisting_{}", std::process::id());
+    #[cfg(target_os = "windows")]
+    let reg_subkey_new = format!(r"Software\TciTxTestNew_{}", std::process::id());
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let sandbox_existing = format!(r"Software\tci-sandbox\TciTxTestExisting_{}", std::process::id());
+        let _ = hkcu.delete_subkey_all(&sandbox_existing);
+        let (k, _) = hkcu.create_subkey(&sandbox_existing).unwrap();
+        k.set_value("Setting", &"BEFORE_VAL").unwrap();
+        let _ = hkcu.delete_subkey_all(format!(r"Software\tci-sandbox\TciTxTestNew_{}", std::process::id()));
+    }
+
+    // Build an extraction ZIP that overwrites `shared.txt` and adds `app.exe`
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("shared.txt", opts).unwrap();
+        zw.write_all(b"V2_EXTRACTED").unwrap();
+        zw.start_file("app.exe", opts).unwrap();
+        zw.write_all(b"APP_EXE_V2").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut tx = InstallTransaction::begin(
+        target.clone(),
+        "com.tx.test".to_string(),
+        "TxTestApp".to_string(),
+        "app.exe".to_string(),
+        "perUser".to_string(),
+        vec![],
+        vec![],
+    );
+
+    // 1. Pre-install hooks: overwrite `shared.txt`, create `hooks/pre.txt`, write existing & new registry keys
+    let pre_hooks = vec![
+        HookAction::CopyFile {
+            from: "pre_src.txt".to_string(),
+            to: "shared.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+        HookAction::CopyFile {
+            from: "pre_src.txt".to_string(),
+            to: "hooks/pre.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+        #[cfg(target_os = "windows")]
+        HookAction::WriteRegistry {
+            hive: "HKCU".to_string(),
+            key: reg_subkey_existing.clone(),
+            name: "Setting".to_string(),
+            value: "AFTER_VAL".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+        #[cfg(target_os = "windows")]
+        HookAction::WriteRegistry {
+            hive: "HKCU".to_string(),
+            key: reg_subkey_new.clone(),
+            name: "CreatedByHook".to_string(),
+            value: "1".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+    ];
+    run_declarative_hooks_in_tx(&pre_hooks, &target, &mut tx).expect("pre_install hooks succeed");
+    assert_eq!(fs::read(target.join("shared.txt")).unwrap(), b"PRE_CONTENT");
+    assert!(target.join("hooks/pre.txt").exists());
+
+    // 2. Staged extraction
+    let staged = extract_payload_staged(Cursor::new(zip_buf), &target, None, |_| {}).unwrap();
+    tx.attach_staged_extraction(staged);
+    assert_eq!(fs::read(target.join("shared.txt")).unwrap(), b"V2_EXTRACTED");
+
+    // 3. Auxiliary file backup (`uninstall.exe`)
+    tx.backup_or_track_file(&target.join("uninstall.exe")).unwrap();
+    fs::write(target.join("uninstall.exe"), b"NEW_UNINST").unwrap();
+
+    // 4. Post-install hooks: overwrite `shared.txt` again, then fail on missing source
+    let post_hooks = vec![
+        HookAction::CopyFile {
+            from: "post_src.txt".to_string(),
+            to: "shared.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+        HookAction::CopyFile {
+            from: "does_not_exist.txt".to_string(),
+            to: "never_created.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+    ];
+    assert!(run_declarative_hooks_in_tx(&post_hooks, &target, &mut tx).is_err());
+
+    // Roll back entire transaction -> must restore V1_ORIGINAL, OLD_UNINST, BEFORE_VAL, and delete created files/dirs
+    tx.rollback();
+
+    assert_eq!(fs::read(target.join("shared.txt")).unwrap(), b"V1_ORIGINAL");
+    assert_eq!(fs::read(target.join("uninstall.exe")).unwrap(), b"OLD_UNINST");
+    assert!(!target.join("app.exe").exists());
+    assert!(!target.join("hooks/pre.txt").exists());
+    assert!(!target.join("hooks").exists());
+    assert!(!target.join(".tci-tx-backup").exists());
+    assert!(!target.join(".tci-backup").exists());
+
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let sandbox_existing = format!(r"Software\tci-sandbox\TciTxTestExisting_{}", std::process::id());
+        let k = hkcu.open_subkey(&sandbox_existing).expect("existing key must remain");
+        let val: String = k.get_value("Setting").unwrap();
+        assert_eq!(val, "BEFORE_VAL");
+        let _ = hkcu.delete_subkey_all(&sandbox_existing);
+
+        let sandbox_new = format!(r"Software\tci-sandbox\TciTxTestNew_{}", std::process::id());
+        assert!(hkcu.open_subkey(&sandbox_new).is_err(), "new hook registry key must be deleted");
+    }
+
+    // Also test implicit Drop rollback when `commit()` is not called
+    {
+        let mut drop_tx = InstallTransaction::begin(
+            target.clone(),
+            "com.tx.drop".to_string(),
+            "DropApp".to_string(),
+            "app.exe".to_string(),
+            "perUser".to_string(),
+            vec![],
+            vec![],
+        );
+        let drop_hooks = vec![HookAction::CopyFile {
+            from: "pre_src.txt".to_string(),
+            to: "shared.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        }];
+        run_declarative_hooks_in_tx(&drop_hooks, &target, &mut drop_tx).unwrap();
+        assert_eq!(fs::read(target.join("shared.txt")).unwrap(), b"PRE_CONTENT");
+        // drop_tx dropped without commit()
+    }
+    assert_eq!(fs::read(target.join("shared.txt")).unwrap(), b"V1_ORIGINAL");
+
+    // Standalone `run_declarative_hooks` rollback on error restores pre-existing overwritten file
+    let failing_hooks = vec![
+        HookAction::CopyFile {
+            from: "pre_src.txt".to_string(),
+            to: "shared.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+        HookAction::CopyFile {
+            from: "missing.txt".to_string(),
+            to: "other.txt".to_string(),
+            on_error: HookErrorPolicy::Required,
+        },
+    ];
+    assert!(run_declarative_hooks(&failing_hooks, &target).is_err());
+    assert_eq!(fs::read(target.join("shared.txt")).unwrap(), b"V1_ORIGINAL");
+
+    match prev_dry {
+        Some(v) => std::env::set_var("TCI_DRY_RUN", v),
+        None => std::env::remove_var("TCI_DRY_RUN"),
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn process_termination_api_requires_verified_install_dir() {
+    use tauri_custom_installer_core::process::close_running_app_processes;
+    let err = close_running_app_processes("app.exe", None).unwrap_err();
+    assert!(err.starts_with("UNVERIFIED_TARGET:"));
+    assert!(close_running_app_processes_strict(
+        "app.exe",
+        Path::new("C:\\nonexistent_tci_proc_dir_98765"),
+    )
+    .is_ok());
+}
+
+#[test]
+fn sfx_v4_hybrid_ed25519_mldsa65_verification_uninstaller_and_negative_tests() {
+    let dir = TempDir::new("tci-sfx-v4-hybrid");
+    let exe_path = dir.path().join("HybridSetup.exe");
+
+    let ed_key = SigningKey::from_bytes(&[0x19u8; 32]);
+    let ed_pub = ed_key.verifying_key().to_bytes();
+
+    // Deterministic FIPS 204 ML-DSA-65 seed KAT matching @noble/post-quantum ml_dsa65
+    let pq_seed: [u8; 32] = [0x42u8; 32];
+    let ml_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&pq_seed.into());
+    let ml_vk_bytes = ml_sk.verifying_key().encode().as_slice().to_vec();
+    assert_eq!(ml_vk_bytes.len(), ML_DSA_65_PUBKEY_BYTES);
+    let pq_sha: [u8; 32] = Sha256::digest(&ml_vk_bytes).into();
+    let expected_kat_hex = "2f40048b7202cf1d33e0af88f0695e076d00fea5be3d201d667021afe09c23c1";
+    let actual_kat_hex: String = pq_sha.iter().map(|b| format!("{:02x}", b)).collect();
+    assert_eq!(actual_kat_hex, expected_kat_hex);
+
+    let runtime = b"MZ_TEST_HYBRID_V4_RUNTIME_STUB_0123456789ABCDEF".to_vec();
+    let ui_plain = b"PK_HYBRID_V4_UI_ARCHIVE".to_vec();
+    let payload = b"ZSTD_HYBRID_V4_PAYLOAD_DATA".to_vec();
+    let manifest_json = serde_json::to_vec(&serde_json::json!({
+        "appName": "HybridPQApp",
+        "appId": "com.hybrid.pq",
+        "version": "1.0.0",
+        "publisher": "PQ Corp",
+        "executableName": "hybrid.exe"
+    }))
+    .unwrap();
+
+    let runtime_sha: [u8; 32] = Sha256::digest(&runtime).into();
+    let ui_sha: [u8; 32] = Sha256::digest(&ui_plain).into();
+    let payload_sha: [u8; 32] = Sha256::digest(&payload).into();
+    let manifest_sha: [u8; 32] = Sha256::digest(&manifest_json).into();
+
+    let runtime_size = runtime.len() as u64;
+    let mut ui_armored = ui_plain;
+    transform_armor_v3_bytes(
+        &mut ui_armored,
+        &manifest_sha,
+        &ui_sha,
+        runtime_size,
+        ARMOR_SECTION_UI,
+    );
+    let mut manifest_armored = manifest_json;
+    transform_armor_v3_bytes(
+        &mut manifest_armored,
+        &manifest_sha,
+        &ui_sha,
+        runtime_size,
+        ARMOR_SECTION_MANIFEST,
+    );
+
+    let ui_offset = runtime_size;
+    let ui_size = ui_armored.len() as u64;
+    let payload_offset = ui_offset + ui_size;
+    let payload_size = payload.len() as u64;
+    let manifest_offset = payload_offset + payload_size;
+    let manifest_size = manifest_armored.len() as u64;
+    let sigblock_offset = manifest_offset + manifest_size;
+
+    let dummy_sigblock = encode_v4_sigblock(&[
+        V4SigEntry {
+            alg_id: SIG_ALG_ED25519,
+            pubkey: ed_pub.to_vec(),
+            setup_signature: vec![0u8; 64],
+            uninstaller_signature: vec![0u8; 64],
+        },
+        V4SigEntry {
+            alg_id: SIG_ALG_ML_DSA_65,
+            pubkey: ml_vk_bytes.clone(),
+            setup_signature: vec![0u8; ML_DSA_65_SIG_BYTES],
+            uninstaller_signature: vec![0u8; ML_DSA_65_SIG_BYTES],
+        },
+    ])
+    .unwrap();
+    let sigblock_size = dummy_sigblock.len() as u64;
+
+    let pubkeys = [
+        (SIG_ALG_ED25519, ed_pub.as_slice()),
+        (SIG_ALG_ML_DSA_65, ml_vk_bytes.as_slice()),
+    ];
+
+    let setup_msg = build_v4_signing_message(
+        SFX_V4_DOMAIN_SETUP,
+        runtime_size,
+        &runtime_sha,
+        ui_offset,
+        ui_size,
+        &ui_sha,
+        payload_offset,
+        payload_size,
+        &payload_sha,
+        manifest_offset,
+        manifest_size,
+        &manifest_sha,
+        sigblock_offset,
+        sigblock_size,
+        &pubkeys,
+    );
+    let uninst_msg = build_v4_signing_message(
+        SFX_V4_DOMAIN_UNINSTALLER,
+        runtime_size,
+        &runtime_sha,
+        ui_offset,
+        ui_size,
+        &ui_sha,
+        ui_offset + ui_size,
+        0,
+        &[0u8; 32],
+        ui_offset + ui_size,
+        manifest_size,
+        &manifest_sha,
+        ui_offset + ui_size + manifest_size,
+        sigblock_size,
+        &pubkeys,
+    );
+
+    let ed_setup_sig = ed_key.sign(&setup_msg).to_bytes().to_vec();
+    let ed_uninst_sig = ed_key.sign(&uninst_msg).to_bytes().to_vec();
+    let pq_setup_sig = ml_sk
+        .expanded_key()
+        .sign_deterministic(&setup_msg, &[])
+        .unwrap()
+        .encode()
+        .as_slice()
+        .to_vec();
+    let pq_uninst_sig = ml_sk
+        .expanded_key()
+        .sign_deterministic(&uninst_msg, &[])
+        .unwrap()
+        .encode()
+        .as_slice()
+        .to_vec();
+    assert_eq!(pq_setup_sig.len(), ML_DSA_65_SIG_BYTES);
+
+    let sigblock = encode_v4_sigblock(&[
+        V4SigEntry {
+            alg_id: SIG_ALG_ED25519,
+            pubkey: ed_pub.to_vec(),
+            setup_signature: ed_setup_sig,
+            uninstaller_signature: ed_uninst_sig,
+        },
+        V4SigEntry {
+            alg_id: SIG_ALG_ML_DSA_65,
+            pubkey: ml_vk_bytes.clone(),
+            setup_signature: pq_setup_sig,
+            uninstaller_signature: pq_uninst_sig,
+        },
+    ])
+    .unwrap();
+    assert_eq!(sigblock.len() as u64, sigblock_size);
+
+    let footer = TciFooter {
+        runtime_size,
+        ui_offset,
+        ui_size,
+        payload_offset,
+        payload_size,
+        manifest_offset,
+        manifest_size,
+        sigblock_offset,
+        sigblock_size,
+        payload_sha256: payload_sha,
+        ui_sha256: ui_sha,
+        manifest_sha256: manifest_sha,
+        runtime_sha256: runtime_sha,
+        format_version: 4,
+        is_v2_armored: true,
+        ..Default::default()
+    };
+
+    let mut exe_bytes = Vec::new();
+    exe_bytes.extend_from_slice(&runtime);
+    exe_bytes.extend_from_slice(&ui_armored);
+    exe_bytes.extend_from_slice(&payload);
+    exe_bytes.extend_from_slice(&manifest_armored);
+    exe_bytes.extend_from_slice(&sigblock);
+    exe_bytes.extend_from_slice(&footer.to_v4_bytes());
+    fs::write(&exe_path, &exe_bytes).unwrap();
+
+    // Positive verification
+    let read_back = read_footer_from_path(&exe_path).expect("must read V4 footer");
+    assert_eq!(read_back.format_version, 4);
+    assert!(verify_v4_footer(&exe_path, &read_back, Some(&ed_pub), Some(&pq_sha)).is_ok());
+    assert!(read_appended_manifest_checked(&exe_path).unwrap().is_some());
+    assert!(read_appended_ui_zip(&exe_path).unwrap().is_some());
+
+    // Authenticode trailer + decoy V4 magic coexistence
+    let auth_path = dir.path().join("HybridSetup-auth.exe");
+    let mut with_auth = exe_bytes.clone();
+    with_auth.extend_from_slice(&[0x30, 0x82, 0x01, 0x00]);
+    with_auth.extend_from_slice(b"TCI_SFX_V4\0\x04\xfe\x20\x26\0");
+    with_auth.extend_from_slice(&[0x55; 96]);
+    fs::write(&auth_path, &with_auth).unwrap();
+    let auth_footer = read_footer_from_path(&auth_path).expect("must skip decoy V4 magic");
+    assert_eq!(auth_footer.format_version, 4);
+    assert!(verify_v4_footer(&auth_path, &auth_footer, Some(&ed_pub), Some(&pq_sha)).is_ok());
+
+    // Stripped uninstaller carries both Ed25519 + ML-DSA-65 signatures & verifies under UNINST domain
+    let uninst_path = dir.path().join("uninstall.exe");
+    write_stripped_uninstaller(&exe_path, &uninst_path).unwrap();
+    let uninst_footer = read_footer_from_path(&uninst_path).expect("uninstaller must have V4 footer");
+    assert_eq!(uninst_footer.format_version, 4);
+    assert_eq!(uninst_footer.payload_size, 0);
+    assert!(verify_v4_footer(&uninst_path, &uninst_footer, Some(&ed_pub), Some(&pq_sha)).is_ok());
+
+    // Negative: Flip 1 byte in ML-DSA-65 setup signature (Ed25519 remains valid) -> MUST FAIL (AND)
+    let pq_tamper_path = dir.path().join("HybridSetup-pq-tamper.exe");
+    let mut pq_tamper = exe_bytes.clone();
+    let pq_sig_byte_offset = (sigblock_offset as usize) + sigblock.len() - ML_DSA_65_SIG_BYTES - 500;
+    pq_tamper[pq_sig_byte_offset] ^= 0x01;
+    fs::write(&pq_tamper_path, &pq_tamper).unwrap();
+    let pq_tamper_footer = read_footer_from_path(&pq_tamper_path).unwrap();
+    assert!(verify_v4_footer(&pq_tamper_path, &pq_tamper_footer, Some(&ed_pub), Some(&pq_sha)).is_err());
+
+    // Negative: Flip 1 byte in Ed25519 setup signature (ML-DSA-65 remains valid) -> MUST FAIL (AND)
+    let ed_tamper_path = dir.path().join("HybridSetup-ed-tamper.exe");
+    let mut ed_tamper = exe_bytes.clone();
+    // Ed25519 entry starts at sigblock_offset + 10 (magic+count) + 7 (hdr) + 32 (pubkey)
+    let ed_sig_byte_offset = (sigblock_offset as usize) + 10 + 7 + 32 + 4;
+    ed_tamper[ed_sig_byte_offset] ^= 0x01;
+    fs::write(&ed_tamper_path, &ed_tamper).unwrap();
+    let ed_tamper_footer = read_footer_from_path(&ed_tamper_path).unwrap();
+    assert!(verify_v4_footer(&ed_tamper_path, &ed_tamper_footer, Some(&ed_pub), Some(&pq_sha)).is_err());
+
+    // Negative: Wrong PQ pubkey SHA-256 pin -> MUST FAIL
+    let wrong_pq_pin = [0xAAu8; 32];
+    assert!(verify_v4_footer(&exe_path, &read_back, Some(&ed_pub), Some(&wrong_pq_pin)).is_err());
+
+    // Negative: Sigblock bounds and malformed TLV rejections
+    let single_entry_len = 10 + 7 + 32 + 64 + 64;
+    assert!(parse_v4_sigblock(&sigblock[..single_entry_len]).is_err());
+    let mut wrong_count = sigblock[..single_entry_len].to_vec();
+    wrong_count[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert!(parse_v4_sigblock(&wrong_count).is_err());
+    let mut with_trailing = sigblock.clone();
+    with_trailing.push(0x00);
+    assert!(parse_v4_sigblock(&with_trailing).is_err());
+    assert!(parse_v4_sigblock(&vec![0u8; (MAX_SIGBLOCK_BYTES as usize) + 1]).is_err());
+
+    // Downgrade protection: V3 footer rejected when require_hybrid = true
+    let mut v3_footer = TciFooter {
+        format_version: 3,
+        ..Default::default()
+    };
+    v3_footer.payload_size = 100;
+    assert!(enforce_footer_policy_with_hybrid(&v3_footer, true, true).is_err());
+    assert!(enforce_footer_policy_with_hybrid(&read_back, true, true).is_ok());
+
+    // Cross-verify footer size constant matches to_v4_bytes()
+    assert_eq!(footer.to_v4_bytes().len(), TCI_FOOTER_SIZE_V4);
+}
+
+#[test]
+fn sanitizer_and_hook_registry_namespace_hardening() {
+    // B-6: `.tci` ownership/manifest paths and backup directories rejected, `.tci/certs/<file>` preserved
+    assert!(sanitize_archive_entry_path(".tci/manifest.json").is_none());
+    assert!(sanitize_archive_entry_path(".TCI\\MANIFEST.JSON").is_none());
+    assert!(sanitize_archive_entry_path(".tci/onboarding.json").is_none());
+    assert!(sanitize_archive_entry_path(".tci-backup/old.exe").is_none());
+    assert!(sanitize_archive_entry_path("sub/.tci-tx-backup/item.dll").is_none());
+    assert!(sanitize_archive_entry_path(".tci/certs/nested/ca.cer").is_none());
+    assert!(sanitize_archive_entry_path(".tci/certs/0-root.cer").is_some());
+    assert!(sanitize_archive_entry_path("my-app.exe").is_some());
+
+    // B-7: Registry hook vendor-namespace allow-list
+    assert!(!is_allowed_hook_registry_key(
+        r"software\wow6432node\microsoft\windows nt\currentversion\image file execution options\app.exe"
+    ));
+    assert!(!is_allowed_hook_registry_key(
+        r"software\classes\*\shell\open\command"
+    ));
+    assert!(!is_allowed_hook_registry_key(
+        r"software\classes\ms-settings\shell\open\command"
+    ));
+    assert!(!is_allowed_hook_registry_key(r"software\policies\acme\app"));
+    assert!(!is_allowed_hook_registry_key(
+        r"software\clients\startmenuinternet\foo"
+    ));
+    assert!(!is_allowed_hook_registry_key(r"software\tci-sandbox\evil"));
+    assert!(!is_allowed_hook_registry_key(r"software\wow6432node"));
+    assert!(is_allowed_hook_registry_key(r"software\acmecorp"));
+    assert!(is_allowed_hook_registry_key(r"software\acmecorp\myapp"));
+    assert!(is_allowed_hook_registry_key(
+        r"software\wow6432node\acmecorp\myapp\settings"
+    ));
 }

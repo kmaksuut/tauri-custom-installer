@@ -53,7 +53,7 @@ This repository includes a zero-dependency permanent orchestrator script at `scr
   cargo check --package tci-runtime
   cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings
   cargo audit
-  bun audit --audit-level=high
+  bun audit --audit-level=moderate
   ```
 
 ## Downstream User CLI Equivalents

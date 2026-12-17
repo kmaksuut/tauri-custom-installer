@@ -7,8 +7,10 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { generateDevCertificate, parseCertificateFile } from '../src/commands/cert';
 import {
   resolveAndValidateSigningKey,
+  resolveOrBuildRuntimeExecutable,
   resolveTauriUpdaterSignature,
   syncAppIconsToInstaller,
+  validatePrivateKeyFileHygiene,
 } from '../src/commands/build';
 import { runClean } from '../src/commands/clean';
 import { runWinget } from '../src/commands/winget';
@@ -18,12 +20,17 @@ import {
   resolveTauriCliCommand,
   splitCommandLine,
 } from '../src/utils/exec';
-import { createPayloadArchiveDetailed } from '../src/utils/archiver';
+import { createPayloadArchiveDetailed, createZipArchive } from '../src/utils/archiver';
 import { obfuscateUiBundleDirectory } from '../src/utils/obfuscator';
 import {
+  buildRuntimePinRecord,
   buildSfxExecutable,
+  deriveMlDsa65FromSeedHex,
   generateEd25519Keypair,
+  generateHybridKeypair,
+  inspectRuntimePinnedPubkey,
   inspectSfxExecutable,
+  verifyRuntimeBinaryPin,
 } from '../src/utils/sfx';
 
 const tempDirs: string[] = [];
@@ -98,7 +105,7 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(loaded.getGreeting()).toBe('SuperSecretInstallerTitle OK');
   });
 
-  it('builds V2 SHA-256 CTR armored SFX executables and detects Authenticode trailers', () => {
+  it('builds V2 SHA-256 CTR armored SFX executables (when explicitly allowed) and rejects unsigned builds by default', () => {
     const workDir = makeTempDir('tci-cli-sfx-');
     const runtimePath = path.join(workDir, 'tci-runtime.exe');
     const uiZipPath = path.join(workDir, 'ui.zip');
@@ -109,6 +116,18 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     fs.writeFileSync(uiZipPath, Buffer.from('PK_FAKE_UI_ARCHIVE_PLAINTEXT_MARKER_XYZ'));
     fs.writeFileSync(payloadPath, Buffer.from('ZSTD_FAKE_PAYLOAD_DATA'));
 
+    // Default trust policy rejects unsigned V1/V2 builds
+    expect(() =>
+      buildSfxExecutable({
+        runtimeExePath: runtimePath,
+        uiZipPath,
+        payloadPath,
+        manifest: { appName: 'ConfidentialAppName', version: '0.2.0' },
+        outputExePath: outExePath,
+        armor: true,
+      })
+    ).toThrow(/unsigned SFX V1\/V2/i);
+
     const buildRes = buildSfxExecutable({
       runtimeExePath: runtimePath,
       uiZipPath,
@@ -116,6 +135,7 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
       manifest: { appName: 'ConfidentialAppName', version: '0.2.0' },
       outputExePath: outExePath,
       armor: true,
+      allowUnsignedLegacy: true,
     });
 
     expect(buildRes.isV2Armored).toBe(true);
@@ -290,6 +310,120 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
         ed25519PublicKeyHex: kp.publicKeyHex,
       })
     ).toThrow(/no Ed25519 private signing key/i);
+
+    expect(() => resolveAndValidateSigningKey(dir, {}, { requireKey: true })).toThrow(
+      /Release builds require an Ed25519/i
+    );
+  });
+
+  it('verifies runtime binary publisher pin records and validates TCI_RUNTIME_PATH', async () => {
+    const workDir = makeTempDir('tci-cli-rtpin-');
+    const kp1 = generateEd25519Keypair();
+    const kp2 = generateEd25519Keypair();
+
+    const pinnedRuntime = path.join(workDir, 'pinned-runtime.exe');
+    const wrongKeyRuntime = path.join(workDir, 'wrong-runtime.exe');
+    const unpinnedRuntime = path.join(workDir, 'unpinned-runtime.exe');
+    const missingMarkerRuntime = path.join(workDir, 'nomarker-runtime.exe');
+    const conflictingRuntime = path.join(workDir, 'conflict-runtime.exe');
+
+    fs.writeFileSync(
+      pinnedRuntime,
+      Buffer.concat([
+        Buffer.from('MZ_RUNTIME_HEADER'),
+        buildRuntimePinRecord(kp1.publicKeyHex, true),
+        Buffer.from('MZ_RUNTIME_TAIL'),
+      ])
+    );
+    fs.writeFileSync(
+      wrongKeyRuntime,
+      Buffer.concat([Buffer.from('MZ'), buildRuntimePinRecord(kp2.publicKeyHex, true)])
+    );
+    fs.writeFileSync(
+      unpinnedRuntime,
+      Buffer.concat([Buffer.from('MZ'), buildRuntimePinRecord(null, false)])
+    );
+    fs.writeFileSync(missingMarkerRuntime, Buffer.from('MZ_NO_PIN_RECORD'));
+    fs.writeFileSync(
+      conflictingRuntime,
+      Buffer.concat([
+        buildRuntimePinRecord(kp1.publicKeyHex, true),
+        buildRuntimePinRecord(kp2.publicKeyHex, true),
+      ])
+    );
+
+    const inspected = inspectRuntimePinnedPubkey(pinnedRuntime);
+    expect(inspected.hasPinMarker).toBe(true);
+    expect(inspected.isPinned).toBe(true);
+    expect(inspected.requiresPinnedV3).toBe(true);
+    expect(inspected.pinnedPubkeyHex).toBe(kp1.publicKeyHex);
+
+    expect(verifyRuntimeBinaryPin(pinnedRuntime, kp1.publicKeyHex).pinnedPubkeyHex).toBe(
+      kp1.publicKeyHex
+    );
+    expect(() => verifyRuntimeBinaryPin(wrongKeyRuntime, kp1.publicKeyHex)).toThrow(/SECURITY:/);
+    expect(() => verifyRuntimeBinaryPin(unpinnedRuntime, kp1.publicKeyHex)).toThrow(/unpinned/i);
+    expect(() => verifyRuntimeBinaryPin(missingMarkerRuntime, kp1.publicKeyHex)).toThrow(
+      /missing an embedded TCI publisher pin/i
+    );
+    expect(() => verifyRuntimeBinaryPin(conflictingRuntime, kp1.publicKeyHex)).toThrow(
+      /conflicting/i
+    );
+
+    // Stripping prior SFX footer still validates the runtime's pin record
+    const uiZipPath = path.join(workDir, 'ui.zip');
+    const payloadPath = path.join(workDir, 'payload.tar.zst');
+    const wrappedSetup = path.join(workDir, 'wrapped-setup.exe');
+    fs.writeFileSync(uiZipPath, Buffer.from('PK_UI'));
+    fs.writeFileSync(payloadPath, Buffer.from('ZSTD_PAYLOAD'));
+    buildSfxExecutable({
+      runtimeExePath: pinnedRuntime,
+      uiZipPath,
+      payloadPath,
+      manifest: { appName: 'PinCheck', version: '1.0.0' },
+      outputExePath: wrappedSetup,
+      signingPrivateKeyPem: kp1.privateKeyPem,
+      verifyRuntimePin: true,
+    });
+    expect(verifyRuntimeBinaryPin(wrappedSetup, kp1.publicKeyHex).pinnedPubkeyHex).toBe(
+      kp1.publicKeyHex
+    );
+
+    const cfg = detectAppConfig(workDir);
+    const prevRuntimeEnv = process.env.TCI_RUNTIME_PATH;
+    try {
+      process.env.TCI_RUNTIME_PATH = pinnedRuntime;
+      await expect(
+        resolveOrBuildRuntimeExecutable(workDir, path.join(workDir, 'installer'), cfg, true, kp1.publicKeyHex)
+      ).resolves.toBe(pinnedRuntime);
+
+      process.env.TCI_RUNTIME_PATH = wrongKeyRuntime;
+      await expect(
+        resolveOrBuildRuntimeExecutable(workDir, path.join(workDir, 'installer'), cfg, true, kp1.publicKeyHex)
+      ).rejects.toThrow(/SECURITY:/);
+
+      process.env.TCI_RUNTIME_PATH = unpinnedRuntime;
+      await expect(
+        resolveOrBuildRuntimeExecutable(workDir, path.join(workDir, 'installer'), cfg, true, kp1.publicKeyHex)
+      ).rejects.toThrow(/unpinned/i);
+
+      process.env.TCI_RUNTIME_PATH = path.join(workDir, 'does-not-exist.exe');
+      await expect(
+        resolveOrBuildRuntimeExecutable(workDir, path.join(workDir, 'installer'), cfg, true, kp1.publicKeyHex)
+      ).rejects.toThrow(/non-existent/i);
+
+      delete process.env.TCI_RUNTIME_PATH;
+      await expect(
+        resolveOrBuildRuntimeExecutable(workDir, path.join(workDir, 'installer'), cfg, true, undefined)
+      ).rejects.toThrow(/Release builds require a publisher Ed25519 key/i);
+
+      await expect(
+        resolveOrBuildRuntimeExecutable(workDir, path.join(workDir, 'installer'), cfg, true, kp1.publicKeyHex)
+      ).rejects.toThrow(/unpinned runtimes are prohibited/i);
+    } finally {
+      if (prevRuntimeEnv !== undefined) process.env.TCI_RUNTIME_PATH = prevRuntimeEnv;
+      else delete process.env.TCI_RUNTIME_PATH;
+    }
   });
 
   it('reads real .sig updater signatures and returns undefined rather than raw SHA-256 when absent', async () => {
@@ -410,5 +544,145 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(yamlText).toContain(
       'InstallerUrl: https://example.com/releases/Legacy-Alias-App-Setup-2.1.0-x64.exe'
     );
+  });
+
+  it('builds valid ZIP archives with pure-Node createZipArchive without archiver', async () => {
+    const srcDir = makeTempDir('tci-cli-zip-src-');
+    const outDir = makeTempDir('tci-cli-zip-out-');
+    fs.mkdirSync(path.join(srcDir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(srcDir, 'index.html'), '<h1>Hello ZIP</h1>');
+    fs.writeFileSync(path.join(srcDir, 'assets', 'app.js'), 'console.log(123);');
+
+    const zipOut = path.join(outDir, 'ui.zip');
+    const zipBytes = await createZipArchive(srcDir, zipOut);
+    expect(zipBytes).toBeGreaterThan(0);
+    const buf = fs.readFileSync(zipOut);
+    expect(buf.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+    expect(buf.includes(Buffer.from('assets/app.js'))).toBe(true);
+  });
+
+  it('matches Rust FIPS 204 ML-DSA-65 KAT vector, builds/verifies SFX V4 Hybrid, and enforces hybrid pins', () => {
+    const deterministicSeed = '42'.repeat(32);
+    const derivedKat = deriveMlDsa65FromSeedHex(deterministicSeed);
+    expect(derivedKat.publicKey.length).toBe(1952);
+    expect(derivedKat.publicKeySha256Hex).toBe(
+      '2f40048b7202cf1d33e0af88f0695e076d00fea5be3d201d667021afe09c23c1'
+    );
+
+    const workDir = makeTempDir('tci-cli-v4-hybrid-');
+    const runtimePath = path.join(workDir, 'tci-runtime-hybrid.exe');
+    const uiZipPath = path.join(workDir, 'ui.zip');
+    const payloadPath = path.join(workDir, 'payload.tar.zst');
+    const outExePath = path.join(workDir, 'HybridSetup.exe');
+
+    const kp = generateHybridKeypair();
+    fs.writeFileSync(
+      runtimePath,
+      Buffer.concat([
+        Buffer.from('MZ_HYBRID_RUNTIME_HEADER'),
+        buildRuntimePinRecord(kp.publicKeyHex, true, kp.mlDsa65PublicKeySha256Hex, true),
+        Buffer.from('MZ_HYBRID_RUNTIME_TAIL'),
+      ])
+    );
+    fs.writeFileSync(uiZipPath, Buffer.from('PK_UI_V4_HYBRID'));
+    fs.writeFileSync(payloadPath, Buffer.from('ZSTD_PAYLOAD_V4_HYBRID'));
+
+    // Verify hybrid pin inspection & mismatch checks
+    expect(verifyRuntimeBinaryPin(runtimePath, kp.publicKeyHex, kp.mlDsa65PublicKeySha256Hex).requiresHybridV4).toBe(
+      true
+    );
+    expect(() => verifyRuntimeBinaryPin(runtimePath, kp.publicKeyHex)).toThrow(
+      /requires hybrid SFX V4/i
+    );
+    expect(() => verifyRuntimeBinaryPin(runtimePath, kp.publicKeyHex, 'aa'.repeat(32))).toThrow(
+      /ML-DSA-65 pubkey SHA-256/i
+    );
+
+    const v3OnlyRuntime = path.join(workDir, 'tci-runtime-v3only.exe');
+    fs.writeFileSync(v3OnlyRuntime, buildRuntimePinRecord(kp.publicKeyHex, true));
+    expect(() =>
+      verifyRuntimeBinaryPin(v3OnlyRuntime, kp.publicKeyHex, kp.mlDsa65PublicKeySha256Hex)
+    ).toThrow(/not hybrid-pinned/i);
+
+    const res = buildSfxExecutable({
+      runtimeExePath: runtimePath,
+      uiZipPath,
+      payloadPath,
+      manifest: { appName: 'HybridApp', version: '0.3.4' },
+      outputExePath: outExePath,
+      armor: true,
+      signingPrivateKeyPem: kp.privateKeyPem,
+      mlDsa65SeedHex: kp.mlDsa65SeedHex,
+      verifyRuntimePin: true,
+    });
+
+    expect(res.formatVersion).toBe(4);
+    expect(res.isV4HybridSigned).toBe(true);
+    expect(res.sigblockBytes).toBeGreaterThan(5000);
+    expect(res.mlDsa65PubkeySha256Hex).toBe(kp.mlDsa65PublicKeySha256Hex);
+
+    const inspected = inspectSfxExecutable(outExePath);
+    expect(inspected.hasFooter).toBe(true);
+    expect(inspected.formatVersion).toBe(4);
+    expect(inspected.isV4HybridSigned).toBe(true);
+    expect(inspected.signatureValid).toBe(true);
+    expect(inspected.ed25519SignatureValid).toBe(true);
+    expect(inspected.mlDsa65SignatureValid).toBe(true);
+    expect(inspected.runtimeDigestValid).toBe(true);
+
+    // Tamper 1 byte in Ed25519 signature inside sigblock -> AND verification fails
+    const sigOff = inspected.sigblockOffset!;
+    const edTamperPath = path.join(workDir, 'HybridSetup-ed-bad.exe');
+    const edBuf = Buffer.from(fs.readFileSync(outExePath));
+    edBuf[sigOff + 10 + 7 + 32 + 2] ^= 0x01;
+    fs.writeFileSync(edTamperPath, edBuf);
+    const edBad = inspectSfxExecutable(edTamperPath);
+    expect(edBad.ed25519SignatureValid).toBe(false);
+    expect(edBad.mlDsa65SignatureValid).toBe(true);
+    expect(edBad.signatureValid).toBe(false);
+
+    // Tamper 1 byte in ML-DSA-65 setup signature inside sigblock -> AND verification fails
+    // ML-DSA-65 entry layout ends with: [setup_signature (3309B)][uninstaller_signature (3309B)]
+    const pqTamperPath = path.join(workDir, 'HybridSetup-pq-bad.exe');
+    const pqBuf = Buffer.from(fs.readFileSync(outExePath));
+    pqBuf[sigOff + inspected.sigblockSize! - 3309 - 100] ^= 0x01;
+    fs.writeFileSync(pqTamperPath, pqBuf);
+    const pqBad = inspectSfxExecutable(pqTamperPath);
+    expect(pqBad.ed25519SignatureValid).toBe(true);
+    expect(pqBad.mlDsa65SignatureValid).toBe(false);
+    expect(pqBad.signatureValid).toBe(false);
+  });
+
+  it('generates 32-byte ML-DSA-65 seed files on `tci cert keygen --hybrid` and rejects git-tracked key files', () => {
+    const cliRoot = path.resolve(__dirname, '..');
+    const repoRoot = path.resolve(cliRoot, '..', '..');
+    const cliBin = path.join(cliRoot, 'bin', 'tci.js');
+    const keyOutDir = makeTempDir('tci-cli-keygen-hybrid-');
+
+    const keygenOut = execFileSync(
+      'node',
+      [cliBin, 'cert', 'keygen', '--hybrid', '--out-dir', keyOutDir],
+      { cwd: cliRoot, encoding: 'utf8' }
+    );
+    expect(keygenOut).toContain('TCI_TRUSTED_PQ_PUBKEY_SHA256=');
+    expect(keygenOut).toContain('TCI_REQUIRE_HYBRID=1');
+
+    const seedPath = path.join(keyOutDir, 'tci-signing-mldsa65.seed.hex');
+    const pqPubShaPath = path.join(keyOutDir, 'tci-signing-mldsa65.pub.sha256');
+    expect(fs.existsSync(path.join(keyOutDir, 'tci-signing.key.pem'))).toBe(true);
+    expect(fs.existsSync(path.join(keyOutDir, 'tci-signing.pub.hex'))).toBe(true);
+    expect(fs.existsSync(seedPath)).toBe(true);
+    expect(fs.existsSync(pqPubShaPath)).toBe(true);
+
+    const seedHex = fs.readFileSync(seedPath, 'utf8').trim();
+    expect(seedHex).toMatch(/^[0-9a-f]{64}$/);
+    const pqShaHex = fs.readFileSync(pqPubShaPath, 'utf8').trim();
+    expect(pqShaHex).toBe(deriveMlDsa65FromSeedHex(seedHex).publicKeySha256Hex);
+
+    // B-16: reject directory or git-tracked secret files
+    expect(() => validatePrivateKeyFileHygiene(keyOutDir)).toThrow(/not a regular file/i);
+    expect(() =>
+      validatePrivateKeyFileHygiene(path.join(repoRoot, 'package.json'), repoRoot)
+    ).toThrow(/tracked by git/i);
   });
 });

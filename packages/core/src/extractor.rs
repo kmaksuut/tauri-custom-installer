@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use crate::footer::{
 };
 use crate::models::{AppManifest, InstallManifest, InstallProgress, InstalledFileEntry};
 use crate::safe_fs::{
-    atomic_write_file, is_reparse_point, safe_create_dir_all, safe_create_file,
+    atomic_write_file, is_reparse_point, safe_create_dir_all, safe_create_file, safe_open_read,
     safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
 };
 
@@ -27,7 +27,7 @@ const MAX_FILE_COUNT: usize = 50_000;
 const MAX_ENTRY_PATH_LEN: usize = 1024;
 
 #[inline]
-fn check_extraction_limits(
+pub fn check_extraction_limits(
     file_size: u64,
     total_extracted: u64,
     file_count: usize,
@@ -85,10 +85,24 @@ impl StagedExtraction {
         }
         for (backup_path, original_path) in self.backed_up_files.iter().rev() {
             if backup_path.exists() {
-                if let Some(p) = original_path.parent() {
-                    let _ = fs::create_dir_all(p);
+                if verify_path_contained_no_reparse(&self.target_dir, original_path).is_err() {
+                    continue;
                 }
-                let _ = fs::rename(backup_path, original_path);
+                if let Some(p) = original_path.parent() {
+                    if p != self.target_dir {
+                        let _ = safe_create_dir_all(&self.target_dir, p);
+                    }
+                }
+                if fs::rename(backup_path, original_path).is_err() {
+                    if let (Ok(mut src), Ok(mut dst)) = (
+                        File::open(backup_path),
+                        safe_create_file(&self.target_dir, original_path),
+                    ) {
+                        if io::copy(&mut src, &mut dst).is_ok() {
+                            let _ = dst.sync_all();
+                        }
+                    }
+                }
             }
         }
         let _ = fs::remove_dir_all(&self.backup_dir);
@@ -201,7 +215,9 @@ pub fn is_cancelled() -> bool {
 
 /// Validates and normalizes a relative path inside an archive.
 /// Rejects `..`, root paths, drive letters, NTFS Alternate Data Streams (`:`),
-/// over-long paths, and reserved Windows device names (`CON`, `NUL`, `COM1`, etc.).
+/// over-long paths, internal rollback directories (`.tci-backup`, `.tci-tx-backup`),
+/// ownership/metadata paths under `.tci/` (allowing only staged `.tci/certs/<file>`),
+/// and reserved Windows device names (`CON`, `NUL`, `COM1`, etc.).
 pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
     if raw.len() > MAX_ENTRY_PATH_LEN {
         return None;
@@ -217,12 +233,17 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
 
     let path = Path::new(&normalized);
     let mut clean = PathBuf::new();
+    let mut segments_lower: Vec<String> = Vec::new();
 
     for comp in path.components() {
         match comp {
             Component::Normal(os_str) => {
                 let seg = os_str.to_string_lossy();
                 if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+                    return None;
+                }
+                let seg_lower = seg.trim().to_ascii_lowercase();
+                if seg_lower == ".tci-backup" || seg_lower == ".tci-tx-backup" {
                     return None;
                 }
                 let stem = seg
@@ -258,6 +279,7 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
                 ) {
                     return None;
                 }
+                segments_lower.push(seg_lower);
                 clean.push(os_str);
             }
             Component::CurDir => continue,
@@ -265,11 +287,19 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
         }
     }
 
-    if clean.as_os_str().is_empty() {
-        None
-    } else {
-        Some(clean)
+    if segments_lower.is_empty() {
+        return None;
     }
+
+    // Protect `.tci` ownership & metadata directory (`.tci/manifest.json`, `.tci/onboarding.json`);
+    // only staged X.509 certificate files `.tci/certs/<filename>` are permitted.
+    if segments_lower[0] == ".tci"
+        && !(segments_lower.len() == 3 && segments_lower[1] == "certs")
+    {
+        return None;
+    }
+
+    Some(clean)
 }
 
 /// Backward-compatible wrapper around `extract_payload_detailed` returning total extracted bytes.
@@ -719,17 +749,39 @@ fn backup_if_exists(
     backed_up_files: &mut Vec<(PathBuf, PathBuf)>,
     created_files: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
-    if out_path.exists() {
-        if let Ok(rel) = out_path.strip_prefix(target_root) {
-            let b_path = backup_dir.join(rel);
-            if let Some(p) = b_path.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            if fs::rename(out_path, &b_path).is_ok() {
-                backed_up_files.push((b_path, out_path.to_path_buf()));
-                return Ok(());
-            }
+    if fs::symlink_metadata(out_path).is_ok() {
+        if is_reparse_point(out_path) {
+            return Err(format!(
+                "SECURITY: Refusing to back up or overwrite reparse point {:?}",
+                out_path
+            ));
         }
+        verify_path_contained_no_reparse(target_root, out_path)?;
+        let rel = out_path.strip_prefix(target_root).map_err(|_| {
+            format!(
+                "SECURITY: File {:?} is outside target root {:?}.",
+                out_path, target_root
+            )
+        })?;
+        let b_path = backup_dir.join(rel);
+        if let Some(p) = b_path.parent() {
+            fs::create_dir_all(p)
+                .map_err(|e| format!("Failed creating backup directory {:?}: {}", p, e))?;
+        }
+        if fs::rename(out_path, &b_path).is_err() {
+            let mut src = safe_open_read(target_root, out_path)?;
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&b_path)
+                .map_err(|e| format!("Failed creating backup file {:?}: {}", b_path, e))?;
+            io::copy(&mut src, &mut dst)
+                .map_err(|e| format!("Failed copying {:?} to backup {:?}: {}", out_path, b_path, e))?;
+            dst.sync_all()
+                .map_err(|e| format!("Failed flushing backup {:?}: {}", b_path, e))?;
+        }
+        backed_up_files.push((b_path, out_path.to_path_buf()));
+        return Ok(());
     }
     created_files.push(out_path.to_path_buf());
     Ok(())
@@ -843,20 +895,14 @@ where
     // 1. Check appended SFX footer in current executable (streaming from disk, constant memory)
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(footer) = read_footer_from_current_exe() {
-            if footer.format_version == 3 {
-                crate::footer::verify_v3_footer(&exe_path, &footer, None)?;
-            } else if crate::footer::pinned_ed25519_pubkey().is_some() {
-                return Err(
-                    "SECURITY: Unsigned SFX V1/V2 payload rejected by pinned runtime.".to_string(),
-                );
-            }
+            crate::footer::verify_sfx_footer(&exe_path, &footer)?;
 
             if footer.payload_size > 0 {
                 let mut section =
                     SectionReader::open(&exe_path, footer.payload_offset, footer.payload_size)
                         .map_err(|e| format!("Failed opening appended payload section: {}", e))?;
 
-                if footer.format_version == 3 || footer.payload_sha256 != [0u8; 32] {
+                if footer.format_version >= 3 || footer.payload_sha256 != [0u8; 32] {
                     on_progress(InstallProgress {
                         stage: "verifying".into(),
                         current_file: "Verifying payload integrity (SHA-256)...".into(),
@@ -915,13 +961,7 @@ pub fn get_embedded_or_external_payload() -> Result<Vec<u8>, String> {
 
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(footer) = read_footer_from_current_exe() {
-            if footer.format_version == 3 {
-                crate::footer::verify_v3_footer(&exe_path, &footer, None)?;
-            } else if crate::footer::pinned_ed25519_pubkey().is_some() {
-                return Err(
-                    "SECURITY: Unsigned SFX V1/V2 payload rejected by pinned runtime.".to_string(),
-                );
-            }
+            crate::footer::verify_sfx_footer(&exe_path, &footer)?;
 
             if footer.payload_size > 0 {
                 let mut section =

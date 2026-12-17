@@ -4,10 +4,10 @@
 [![Security Policy](https://img.shields.io/badge/Security-Policy-green.svg)](./SECURITY.md)
 [![LLMs](https://img.shields.io/badge/AI-llms.txt-purple.svg)](./llms.txt)
 
-Build fast, customizable, web-powered **Windows Self-Extracting (SFX V3) installers** for **Tauri v2** applications—without NSIS, Inno Setup, or WebView bootstrapper bloat.
+Build fast, customizable, web-powered **Windows Self-Extracting (SFX V3 / Hybrid Post-Quantum V4) installers** for **Tauri v2** applications—without NSIS, Inno Setup, or WebView bootstrapper bloat.
 
 > [!NOTE]
-> `tauri-custom-installer` replaces legacy script-based installers with a compact Tauri v2 SFX runtime stub (`tci-runtime.exe`), streaming `.tar.zst` / `.zip` decompression, native Win32 OS integration (zero runtime PowerShell/shell-outs), strict-CSP release UI obfuscation, Ed25519-signed SFX V3 / SHA-256 CTR armoring, full-lifecycle transactional rollback, and browser-based hot-reload previewing.
+> `tauri-custom-installer` (`v0.4.0+`) replaces legacy script-based installers with a compact Tauri v2 SFX runtime stub (`tci-runtime.exe`), streaming `.tar.zst` / `.zip` decompression, native Win32 OS integration (zero runtime PowerShell/shell-outs), strict-CSP release UI obfuscation, **mandatory release Ed25519 signing (SFX V3)** or **Hybrid Ed25519 + FIPS 204 ML-DSA-65 post-quantum signing (SFX V4)**, SHA-256 CTR armoring, unified LIFO transactional rollback, and browser-based hot-reload previewing.
 
 <p align="center">
   <img src="./assets/tci1.png" alt="Tauri Custom Installer Welcome Screen" width="48%" />
@@ -22,21 +22,22 @@ Build fast, customizable, web-powered **Windows Self-Extracting (SFX V3) install
 Traditional installers run rigid 1990s scripts (NSIS) or download massive 100MB+ Chromium runtimes. `tauri-custom-installer` packages everything into **a single standalone `.exe`** with zero external dependencies:
 
 ```text
-+-----------------------------------------------------------------------------------------+
-|                                  YourApp-Setup.exe                                      |
-+-----------------------------------------------------------------------------------------+
-| [1] tci-runtime.exe (Lightweight Tauri v2 Rust executable stub)                         |
-| [2] ui.zip          (Compiled Svelte/React/Vue/3D wizard — SHA-256 CTR armored)         |
-| [3] payload archive (Compressed application files: .tar.zst or .zip)                    |
-| [4] manifest.json   (Authoritative app metadata & registry hooks — SHA-256 CTR armored) |
-| [5] 360-byte V3 Footer (Offsets, digests, Ed25519 pubkey & signatures; 136-byte legacy) |
-| [6] [Optional]      (Appended Authenticode PKCS#7 code signature from signtool)         |
-+-----------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------+
+|                                      YourApp-Setup.exe                                            |
++---------------------------------------------------------------------------------------------------+
+| [1] tci-runtime.exe (Lightweight Tauri v2 Rust stub with embedded 97-byte TCI_RUNTIME_PIN_RECORD) |
+| [2] ui.zip          (Compiled Svelte/React/Vue/3D wizard — SHA-256 CTR armored)                   |
+| [3] payload archive (Compressed application files: .tar.zst or .zip)                              |
+| [4] manifest.json   (Authoritative app metadata & registry hooks — SHA-256 CTR armored)           |
+| [5] [V4 only]       (Bounded <= 16 KB TCI_SIG4 TLV block: Ed25519 + ML-DSA-65 pubkeys & sigs)     |
+| [6] Footer          (216-byte TCI_SFX_V4 or 360-byte TCI_SFX_V3 footer — V1/V2 rejected)          |
+| [7] [Optional]      (Appended Authenticode PKCS#7 code signature from signtool.exe)               |
++---------------------------------------------------------------------------------------------------+
 ```
 
 ### What happens when the user double-clicks `YourApp-Setup.exe`?
-1. **Instant Launch**: `tci-runtime.exe` starts immediately and scans its own binary backwards to read the 360-byte SFX V3 footer (or 136-byte V1/V2 footer when unpinned).
-2. **Integrity & In-Memory Unarmoring**: For SFX V3, `tci-runtime.exe` verifies the runtime digest and Ed25519 publisher signature (`TCI_TRUSTED_PUBKEY_HEX` when pinned), then unarmors `ui.zip` and `manifest.json` in RAM via SHA-256 CTR. *(Note: SHA-256 CTR armoring is an obfuscation/packaging transform, **not** confidentiality encryption — never embed secrets, API keys, or private keys in UI bundles or manifests.)*
+1. **Instant Launch**: `tci-runtime.exe` starts immediately and scans its own binary backwards to locate the `TCI_SFX_V4` (216-byte) or `TCI_SFX_V3` (360-byte) footer (`enforce_footer_policy` unconditionally rejects unsigned V1/V2 packages, and `TCI_REQUIRE_HYBRID=1` rejects classical-only V3 downgrades).
+2. **Integrity & In-Memory Unarmoring**: `tci-runtime.exe` verifies the runtime digest, compile-time pinned publisher key (`TCI_TRUSTED_PUBKEY_HEX`, plus `TCI_TRUSTED_PQ_PUBKEY_SHA256` for V4 Hybrid with strict Ed25519 **AND** FIPS 204 ML-DSA-65 verification), then unarmors `ui.zip` and `manifest.json` in RAM via SHA-256 CTR. *(Note: SHA-256 CTR armoring is an obfuscation/packaging transform, **not** confidentiality encryption — never embed secrets, API keys, or private keys in UI bundles or manifests.)*
 3. **Embedded Custom Protocol**: The installer UI loads over `tci://localhost/` directly from RAM without touching the hard drive.
 4. **Authoritative Trust Boundary**: Rust core enforces all security invariants. Malicious frontend IPC tampering cannot alter installation targets or registry keys.
 5. **Streaming Zero-Copy Extraction**: Gigabytes of files decompress in streaming chunks ($O(1)$ RAM usage) with automatic transactional rollback on error.
@@ -65,7 +66,7 @@ Run `init` inside your Tauri v2 project and pick the framework you love:
 
 ### Prerequisites
 
-- **Bun** `>= 1.1` or **Node.js** `>= 18` (`20+` recommended)
+- **Bun** `>= 1.1` or **Node.js** `>= 20.19.0`
 - **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC Build Tools
 - **Tauri v2 CLI**: `@tauri-apps/cli` in your project (`bun add -d @tauri-apps/cli` / `npm install -D @tauri-apps/cli`) **or** `cargo-tauri` (`cargo install tauri-cli`) — required for `tci dev --tauri` and full app builds
 - **Optional (Authenticode signing)**: Windows SDK containing `signtool.exe`
@@ -95,7 +96,7 @@ This command automatically:
 - Creates an `./installer` folder with your chosen template (including `src-tauri/` wired to `tauri-custom-installer-core`).
 - Generates `tci.config.json` in your project root and adapts `beforeDevCommand` / `beforeBuildCommand` to your package manager (`bun`, `npm`, `pnpm`, or `yarn`).
 - Adds `installer:dev`, `installer:build`, `installer:upgrade`, and `installer:clean` helper scripts to your root `package.json`.
-- Updates `.gitignore` to prevent secret leaks (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `.tci/`, `.payload_staging/`).
+- Updates `.gitignore` to prevent secret leaks (`certs/`, `*.pfx`, `*.p12`, `*.key`, `*.key.pem`, `*.seed.hex`, `.tci/`, `.payload_staging/`).
 
 ### Step 2: Install Installer Dependencies & Check Environment
 
@@ -144,17 +145,23 @@ What `tci dev --tauri` does automatically:
    - All Windows Registry writes are redirected to `HKCU\Software\tci-sandbox\...` instead of touching real Add/Remove Programs or `Run` keys.
    - Bundled CryptoAPI certificate enrollment runs format/thumbprint verification as a safe no-op without modifying Windows certificate stores.
 
-### Step 4: (Recommended) Generate Ed25519 Keypair for SFX V3 & Build (`-Setup.exe`)
+### Step 4: Generate Publisher Keys (SFX V3 Ed25519 or V4 Hybrid PQ) & Build (`-Setup.exe`)
 
-For production releases, generate an Ed25519 publisher signing keypair so `tci-runtime` cryptographically verifies your manifest, UI, and payload sections before opening the window:
+Release builds **require** a publisher signing keypair so `tci-runtime` cryptographically verifies your manifest, UI, and payload sections before opening the window. You can generate either classical **SFX V3 (Ed25519)** keys or **SFX V4 Hybrid Post-Quantum (Ed25519 + FIPS 204 ML-DSA-65)** keys:
 
 ```bash
-# Generates ./certs/tci-signing.key.pem (keep secret!) and ./certs/tci-signing.pub.hex
+# Option A (Classical SFX V3): Generates ./certs/tci-signing.key.pem + ./certs/tci-signing.pub.hex
 bunx tci cert keygen
 
-# Point tci build to your private key (or configure sign.ed25519PrivateKeyPath in tci.config.json)
+# Option B (Post-Quantum SFX V4 Hybrid): Also generates 32-byte ./certs/tci-signing-mldsa65.seed.hex
+# and ./certs/tci-signing-mldsa65.pub.sha256
+bunx tci cert keygen --hybrid
+
+# Point tci build to your private key(s) (or configure paths in tci.config.json `sign`)
 # PowerShell:
 $env:TCI_SIGNING_PRIVATE_KEY = Get-Content -Raw ./certs/tci-signing.key.pem
+# For V4 Hybrid (optional):
+$env:TCI_SIGNING_MLDSA65_SEED = (Get-Content -Raw ./certs/tci-signing-mldsa65.seed.hex).Trim()
 ```
 
 Now build the standalone Windows installer:
@@ -166,11 +173,11 @@ bunx tci build            # or: bun run installer:build
 # Using npm / npx:
 npx tci build             # or: npm run installer:build
 
-# Verify the resulting SFX V3 signature, hashes, and Authenticode layout:
+# Verify the resulting SFX V3/V4 signature, runtime pin, hashes, and Authenticode layout:
 bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ```
 
-When an Ed25519 key is configured, `tci build` automatically derives the public key and compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` and `TCI_REQUIRE_PINNED_V3=1` (failing closed unless `--allow-unpinned` is passed). Output artifacts are written to `dist/<AppName>-Setup-<version>-<arch>.exe`.
+`tci build` derives your public key(s) and automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (and `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` when using `--hybrid`, also verifying any `TCI_RUNTIME_PATH` binary). Unpinned release runtimes and unsigned V1/V2 packages are prohibited. Output artifacts are written to `dist/<AppName>-Setup-<version>-<arch>.exe`.
 
 ---
 
@@ -335,11 +342,11 @@ If your application requires target Windows machines to trust an internal CA, lo
 | --- | --- | --- |
 | `tci init [-t template] [-m mode] [-y] [-f]` | — | Scaffold installer UI template, `tci.config.json`, scripts, and `.gitignore` rules |
 | `tci dev [--tauri]` | — | Launch browser HMR simulator or native sandboxed Tauri window (`--tauri`, `TCI_DRY_RUN=1`) |
-| `tci build [--release\|--debug] [--arch] [--skip-app-build] [--allow-unpinned] [--dry-run]` | — | Package single-file SFX V3 Ed25519-signed / V2 armored Windows `-Setup.exe` |
+| `tci build [--release\|--debug] [--arch] [--skip-app-build] [--no-sign] [--dry-run]` | — | Package single-file SFX V3 (Ed25519) or V4 Hybrid (Ed25519 + ML-DSA-65) Windows `-Setup.exe` |
 | `tci cert check [cert.cer]` | — | Locate Windows SDK `signtool.exe` and optionally inspect certificate thumbprint |
 | `tci cert generate [--out-dir] [--subject]` | — | Create self-signed `.cer` + `.key.pem` dev certificate via Node `crypto` |
-| `tci cert keygen [--out-dir]` | — | Generate Ed25519 publisher signing keypair for SFX V3 |
-| `tci cert verify <setup.exe \| cert.cer>` | — | Inspect SFX V1/V2/V3 footer & Ed25519 signature, or verify X.509 `.cer`/`.crt`/`.pem` thumbprint |
+| `tci cert keygen [--hybrid] [--out-dir]` | — | Generate Ed25519 keypair (and optional 32-byte ML-DSA-65 seed with `--hybrid`) |
+| `tci cert verify <setup.exe \| cert.cer>` | — | Inspect SFX V3/V4 footer, hybrid signatures & runtime pin, or verify X.509 thumbprint |
 | `tci winget [-o ./winget] [--url <url>]` | — | Generate WinGet submission YAML manifest (`winget-pkgs`) |
 | `tci upgrade [--reset-ui] [--dry-run]` | `update` | Synchronize client SDK, core crate, and installer metadata to latest version |
 | `tci clean [--all] [--dry-run]` | — | Clean intermediate staging artifacts (`.tci/`, `.payload_staging/`, `dist/`) |
@@ -360,7 +367,10 @@ If your application requires target Windows machines to trust an internal CA, lo
   "obfuscate": true, // Strips sourcemaps, encodes JS strings, externalizes tci-guard.js, enables SFX CTR armor
   "ui": {
     "root": "./installer",
-    "outDir": "./installer/dist"
+    "outDir": "./installer/dist",
+    "window": {
+      "frame": false // Set true to re-enable the 1px Windows 11 DWM border
+    }
   },
   "install": {
     "mode": "perUser", // "perUser" | "perMachine" | "both"
@@ -388,14 +398,17 @@ If your application requires target Windows machines to trust an internal CA, lo
     }
   ],
   "sign": {
-    // Authenticode PE code signing (signtool.exe)
-    "pfxPath": "./certs/codesign.pfx",
-    "passwordEnv": "TCI_PFX_PASSWORD",
+    // Authenticode PE code signing (signtool.exe — prefer certificateThumbprint or sign.command over PFX /p argv)
+    "certificateThumbprint": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
     "timestampUrl": "http://timestamp.digicert.com",
-    // SFX V3 Ed25519 manifest & runtime pinning
+    // Mandatory release SFX V3 Ed25519 manifest & runtime pinning
     "ed25519PrivateKeyPath": "./certs/tci-signing.key.pem",
     "ed25519PrivateKeyEnv": "TCI_SIGNING_PRIVATE_KEY",
-    "ed25519PublicKeyHex": "64-hex-chars-from-tci-cert-keygen"
+    "ed25519PublicKeyHex": "64-hex-chars-from-tci-cert-keygen",
+    // Optional Post-Quantum SFX V4 Hybrid (Ed25519 + FIPS 204 ML-DSA-65 via `tci cert keygen --hybrid`)
+    "mlDsa65SeedPath": "./certs/tci-signing-mldsa65.seed.hex",
+    "mlDsa65SeedEnv": "TCI_SIGNING_MLDSA65_SEED",
+    "mlDsa65PublicKeySha256": "64-hex-chars-sha256-of-mldsa65-pubkey"
   },
   "output": "./dist"
 }
@@ -405,9 +418,9 @@ If your application requires target Windows machines to trust an internal CA, lo
 
 ## 📦 Monorepo Architecture
 
-- [`packages/core`](./packages/core/README.md) (`tauri-custom-installer-core`): Rust SFX V1/V2/V3 engine, `SectionReader`, `.tar.zst`/`.zip` handle-verified transactional extractor, Win32 COM/CryptoAPI OS integration, Registry sandbox, and `tci://` protocol handler.
+- [`packages/core`](./packages/core/README.md) (`tauri-custom-installer-core`): Rust SFX V3/V4 Hybrid (Ed25519 + FIPS 204 ML-DSA-65) engine, `SectionReader`, `.tar.zst`/`.zip` handle-verified transactional extractor, Win32 COM/CryptoAPI/DWM OS integration, Registry sandbox, `tci://` protocol handler, and `packages/core/fuzz/` `cargo-fuzz` targets.
 - [`packages/client`](./packages/client/README.md) (`@tauri-custom-installer/client`): Framework-agnostic SDK (`InstallerApi`, `createInstallerStore`, simulator driver, RTL/i18n) + React/Svelte/Vue/Solid bindings.
-- [`packages/cli`](./packages/cli/README.md) (`@tauri-custom-installer/cli`): `tci` CLI for scaffolding, obfuscation, SFX V3/V2 packaging, certificates, signing, and WinGet generation.
+- [`packages/cli`](./packages/cli/README.md) (`@tauri-custom-installer/cli`): `tci` CLI for scaffolding, obfuscation, SFX V3/V4 Hybrid packaging, pure-Node streaming ZIP creation, certificates, signing, and WinGet generation.
 - [`packages/runtime`](./packages/runtime/Cargo.toml) (`tci-runtime`): Minimal Tauri v2 runtime executable embedded at the head of Single-File SFX binaries.
 - [Architecture Deep-Dive](./docs/ARCHITECTURE.md) | [Integration Guide](./docs/INTEGRATION_GUIDE.md) | [Security Policy](./SECURITY.md) | [CI/CD Guide](./docs/CI_CD.md) | [Windows Registry Spec](./docs/WINDOWS_REGISTRY.md) | [llms.txt](./llms.txt)
 
@@ -434,8 +447,8 @@ npm run orchestrate:verify
 
 ## 🔒 Security & Supply-Chain Transparency
 
-- **Supported Releases**: Always use the latest patch release (`>= 0.3.3`). Earlier versions (`<= 0.3.0`) have known security advisories (`TCI-01`–`TCI-07`) — see [`SECURITY.md`](./SECURITY.md) for the full advisory table, architectural defenses, and private vulnerability reporting instructions.
-- **Provenance**: Published npm packages (`@tauri-custom-installer/cli` and `@tauri-custom-installer/client`) are released via **npm Trusted Publishing (GitHub Actions OIDC)** with cryptographic SLSA provenance attestations.
+- **Supported Releases**: Always use the latest release (`>= 0.4.0`). Versions `<= 0.3.0` have known security advisories (`TCI-01`–`TCI-07`) and `0.3.1`–`0.3.4` lack SFX V4 Hybrid PQ signing and `0.4.0` release fail-closed pinning — see [`SECURITY.md`](./SECURITY.md) for the full advisory table, architectural defenses, and private vulnerability reporting instructions.
+- **Provenance**: Published npm packages (`@tauri-custom-installer/cli` and `@tauri-custom-installer/client`) and GitHub Release artifacts are released via SHA-pinned GitHub Actions using **npm Trusted Publishing (OIDC)** and **`actions/attest-build-provenance` (SLSA)** — no long-lived `NPM_TOKEN` secret.
 
 ---
 

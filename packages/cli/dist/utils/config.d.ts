@@ -69,6 +69,9 @@ export interface TciUserConfig {
         ed25519PrivateKeyPath?: string;
         ed25519PrivateKeyEnv?: string;
         ed25519PublicKeyHex?: string;
+        mlDsa65SeedPath?: string;
+        mlDsa65SeedEnv?: string;
+        mlDsa65PublicKeySha256?: string;
     };
     output?: string;
     arch?: Array<'x64' | 'arm64' | 'x86'>;
@@ -108,6 +111,9 @@ export interface AppConfig {
     ed25519PrivateKeyPath?: string;
     ed25519PrivateKeyEnv?: string;
     ed25519PublicKeyHex?: string;
+    mlDsa65SeedPath?: string;
+    mlDsa65SeedEnv?: string;
+    mlDsa65PublicKeySha256?: string;
     createUpdaterArtifacts: boolean;
     windowFrame: boolean;
 }

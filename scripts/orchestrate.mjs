@@ -368,7 +368,7 @@ function runAuditUi() {
 
 function scanDiffAndSecrets() {
   const errors = [];
-  const forbiddenFileRe = /\.(pfx|p12|key|env)(\.pem|\.local)?$/i;
+  const forbiddenFileRe = /\.(pfx|p12|key|env)(\.pem|\.local)?$|\.seed\.hex$/i;
   const gitStatus = spawnSync('git', ['status', '--porcelain'], {
     cwd: ROOT,
     encoding: 'utf8',
@@ -701,7 +701,8 @@ function verifyPackCleanliness(pkgRelDir) {
   const bad = files.filter(
     (p) =>
       /^templates\/[^/]+\/(dist|node_modules|src-tauri\/gen|src-tauri\/payload|src-tauri\/target)\//.test(p) ||
-      /^vendor\/(core\/target|client\/tests)\//.test(p)
+      /^vendor\/(core\/target|core\/fuzz|client\/tests)\//.test(p) ||
+      /^(AGENTS\.md|CLAUDE\.md|llms(-full)?\.txt|\.agents\/|\.claude\/|\.cursor\/)/.test(p)
   );
   if (bad.length > 0) {
     throw new Error(
