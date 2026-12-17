@@ -29,6 +29,12 @@ async function runDev(options = {}) {
         process.exit(1);
     }
     if (options.native || options.tauri) {
+        if ((0, config_1.ensureViteDevWatchIgnored)(installerDir)) {
+            console.log(picocolors_1.default.gray(`  ℹ Added src-tauri watcher exclusions to vite.config to prevent Windows EBUSY locks.`));
+        }
+        if ((0, config_1.ensureCargoCustomProtocolFeature)(installerDir)) {
+            console.log(picocolors_1.default.gray(`  ℹ Updated Cargo.toml [features] so 'tauri dev' loads live HMR URL.`));
+        }
         const tauriCli = (0, exec_1.resolveTauriCliCommand)([installerDir, cwd]);
         if (!tauriCli) {
             console.error(picocolors_1.default.red('❌ Tauri CLI not found (checked local node_modules/.bin/tauri, PATH, and cargo tauri).'));

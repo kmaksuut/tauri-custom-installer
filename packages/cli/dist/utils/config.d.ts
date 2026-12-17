@@ -143,4 +143,16 @@ export declare function mergeTciConfigSign(projectRoot: string, signPatch: NonNu
  * Returns true if `tci.config.json` existed and was updated.
  */
 export declare function upsertTciConfigCertificate(projectRoot: string, certEntry: TciCertificateConfig): boolean;
+/**
+ * Ensures `installer/vite.config.{ts,js,mts}` ignores `src-tauri/`, `.tci/`, and
+ * `.payload_staging/` with both globs and Windows-safe RegExps so parallel Cargo
+ * builds never trigger `EBUSY: resource busy or locked` crashes in Vite's watcher.
+ */
+export declare function ensureViteDevWatchIgnored(installerDir: string): boolean;
+/**
+ * Ensures `installer/src-tauri/Cargo.toml` defines `custom-protocol` as a default Cargo
+ * feature instead of hardcoding it on `tauri` dependencies, allowing `tauri dev`
+ * (`--no-default-features`) to connect cleanly to Vite's live `devUrl`.
+ */
+export declare function ensureCargoCustomProtocolFeature(installerDir: string): boolean;
 export declare function detectAppConfig(cwd?: string): AppConfig;

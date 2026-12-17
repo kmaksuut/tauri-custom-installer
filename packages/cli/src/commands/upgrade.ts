@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import { detectAppConfig, resolveProjectRoot } from '../utils/config';
+import {
+  detectAppConfig,
+  ensureViteDevWatchIgnored,
+  resolveProjectRoot,
+} from '../utils/config';
 import {
   AVAILABLE_TEMPLATES,
   copyDirSync,
@@ -118,18 +122,7 @@ export async function runUpgrade(options: UpgradeOptions = {}): Promise<void> {
     }
   } else {
     // Ensure existing Vite dev configs ignore src-tauri/target to prevent Windows EBUSY watcher crashes
-    for (const viteName of ['vite.config.ts', 'vite.config.js', 'vite.config.mts']) {
-      const vitePath = path.join(targetDir, viteName);
-      if (!fs.existsSync(vitePath)) continue;
-      const viteContent = fs.readFileSync(vitePath, 'utf8');
-      if (!viteContent.includes('src-tauri') && /\bserver\s*:\s*\{/.test(viteContent)) {
-        const patched = viteContent.replace(
-          /\bserver\s*:\s*\{/,
-          "server: {\n    watch: {\n      ignored: ['**/src-tauri/**', '**/.tci/**', '**/.payload_staging/**'],\n    },"
-        );
-        fs.writeFileSync(vitePath, patched, 'utf8');
-      }
-    }
+    ensureViteDevWatchIgnored(targetDir);
   }
 
   // Sync template Rust runtime glue (build.rs, capabilities, src/main.rs) cleanly

@@ -9,6 +9,8 @@ exports.resolveProjectRoot = resolveProjectRoot;
 exports.ensureProjectGitignore = ensureProjectGitignore;
 exports.mergeTciConfigSign = mergeTciConfigSign;
 exports.upsertTciConfigCertificate = upsertTciConfigCertificate;
+exports.ensureViteDevWatchIgnored = ensureViteDevWatchIgnored;
+exports.ensureCargoCustomProtocolFeature = ensureCargoCustomProtocolFeature;
 exports.detectAppConfig = detectAppConfig;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
@@ -132,6 +134,75 @@ function upsertTciConfigCertificate(projectRoot, certEntry) {
     raw.certificates = list;
     node_fs_1.default.writeFileSync(tciConfigPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
     return true;
+}
+const VITE_WATCH_IGNORED_BLOCK = `    watch: {
+      ignored: [
+        '**/src-tauri/**',
+        '**/.tci/**',
+        '**/.payload_staging/**',
+        /[\\\\/]src-tauri(?:[\\\\/]|$)/,
+        /[\\\\/]\\.tci(?:[\\\\/]|$)/,
+        /[\\\\/]\\.payload_staging(?:[\\\\/]|$)/,
+      ],
+    },`;
+/**
+ * Ensures `installer/vite.config.{ts,js,mts}` ignores `src-tauri/`, `.tci/`, and
+ * `.payload_staging/` with both globs and Windows-safe RegExps so parallel Cargo
+ * builds never trigger `EBUSY: resource busy or locked` crashes in Vite's watcher.
+ */
+function ensureViteDevWatchIgnored(installerDir) {
+    for (const viteName of ['vite.config.ts', 'vite.config.js', 'vite.config.mts']) {
+        const vitePath = node_path_1.default.join(installerDir, viteName);
+        if (!node_fs_1.default.existsSync(vitePath))
+            continue;
+        const content = node_fs_1.default.readFileSync(vitePath, 'utf8');
+        if (content.includes('src-tauri(?:')) {
+            return false;
+        }
+        let updated = null;
+        if (/watch\s*:\s*\{\s*ignored\s*:\s*\[[^\]]*src-tauri[^\]]*\]\s*,?\s*\}\s*,?/m.test(content)) {
+            updated = content.replace(/[ \t]*watch\s*:\s*\{\s*ignored\s*:\s*\[[^\]]*src-tauri[^\]]*\]\s*,?\s*\}\s*,?/m, VITE_WATCH_IGNORED_BLOCK);
+        }
+        else if (/\bserver\s*:\s*\{/.test(content)) {
+            updated = content.replace(/\bserver\s*:\s*\{/, `server: {\n${VITE_WATCH_IGNORED_BLOCK}`);
+        }
+        else if (/defineConfig\s*\(\s*\{/.test(content)) {
+            updated = content.replace(/defineConfig\s*\(\s*\{/, `defineConfig({\n  server: {\n${VITE_WATCH_IGNORED_BLOCK}\n  },`);
+        }
+        if (updated && updated !== content) {
+            node_fs_1.default.writeFileSync(vitePath, updated, 'utf8');
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+/**
+ * Ensures `installer/src-tauri/Cargo.toml` defines `custom-protocol` as a default Cargo
+ * feature instead of hardcoding it on `tauri` dependencies, allowing `tauri dev`
+ * (`--no-default-features`) to connect cleanly to Vite's live `devUrl`.
+ */
+function ensureCargoCustomProtocolFeature(installerDir) {
+    const cargoPath = node_path_1.default.join(installerDir, 'src-tauri', 'Cargo.toml');
+    if (!node_fs_1.default.existsSync(cargoPath))
+        return false;
+    let cargoStr = node_fs_1.default.readFileSync(cargoPath, 'utf8');
+    const orig = cargoStr;
+    cargoStr = cargoStr.replace(/features\s*=\s*\[\s*"wry"\s*,\s*"custom-protocol"\s*\]/g, 'features = ["wry"]');
+    if (!/^\[features\]/m.test(cargoStr)) {
+        const featureBlock = '\n[features]\ndefault = ["custom-protocol"]\ncustom-protocol = ["tauri/custom-protocol"]\n';
+        if (/^\[workspace\]/m.test(cargoStr)) {
+            cargoStr = cargoStr.replace(/\s*\[workspace\]/m, `${featureBlock}\n[workspace]`);
+        }
+        else {
+            cargoStr = `${cargoStr.trimEnd()}\n${featureBlock}`;
+        }
+    }
+    if (cargoStr !== orig) {
+        node_fs_1.default.writeFileSync(cargoPath, cargoStr, 'utf8');
+        return true;
+    }
+    return false;
 }
 function detectAppConfig(cwd = process.cwd()) {
     let appName = 'MyTauriApp';

@@ -106,16 +106,7 @@ async function runUpgrade(options = {}) {
     }
     else {
         // Ensure existing Vite dev configs ignore src-tauri/target to prevent Windows EBUSY watcher crashes
-        for (const viteName of ['vite.config.ts', 'vite.config.js', 'vite.config.mts']) {
-            const vitePath = node_path_1.default.join(targetDir, viteName);
-            if (!node_fs_1.default.existsSync(vitePath))
-                continue;
-            const viteContent = node_fs_1.default.readFileSync(vitePath, 'utf8');
-            if (!viteContent.includes('src-tauri') && /\bserver\s*:\s*\{/.test(viteContent)) {
-                const patched = viteContent.replace(/\bserver\s*:\s*\{/, "server: {\n    watch: {\n      ignored: ['**/src-tauri/**', '**/.tci/**', '**/.payload_staging/**'],\n    },");
-                node_fs_1.default.writeFileSync(vitePath, patched, 'utf8');
-            }
-        }
+        (0, config_1.ensureViteDevWatchIgnored)(targetDir);
     }
     // Sync template Rust runtime glue (build.rs, capabilities, src/main.rs) cleanly
     for (const rel of [

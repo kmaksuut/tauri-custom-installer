@@ -276,7 +276,7 @@ pub fn safe_remove_file(root: &Path, target: &Path) -> Result<bool, String> {
         let handle = open_no_follow_handle(target, DELETE_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)?;
         verify_handle_contained(&root_final, &handle, Some(false))?;
 
-        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let ok = unsafe {
             SetFileInformationByHandle(
                 handle.0,
@@ -330,7 +330,7 @@ pub fn safe_remove_empty_dir(root: &Path, target: &Path) -> Result<bool, String>
         let handle = open_no_follow_handle(target, DELETE_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)?;
         verify_handle_contained(&root_final, &handle, Some(true))?;
 
-        let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let ok = unsafe {
             SetFileInformationByHandle(
                 handle.0,
@@ -703,7 +703,7 @@ pub fn safe_create_file(root: &Path, target: &Path) -> Result<File, String> {
         }
         let owned = OwnedHandle(raw_handle);
         if let Err(err) = verify_handle_contained(&root_final, &owned, Some(false)) {
-            let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
             unsafe {
                 let _ = SetFileInformationByHandle(
                     owned.0,

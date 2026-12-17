@@ -18,7 +18,12 @@ import {
 } from '../src/commands/build';
 import { runClean } from '../src/commands/clean';
 import { runWinget } from '../src/commands/winget';
-import { detectAppConfig, resolveProjectRoot } from '../src/utils/config';
+import {
+  detectAppConfig,
+  ensureCargoCustomProtocolFeature,
+  ensureViteDevWatchIgnored,
+  resolveProjectRoot,
+} from '../src/utils/config';
 import {
   escapeCmdBatchArg,
   resolveTauriCliCommand,
@@ -801,5 +806,33 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(fs.existsSync(path.join(noKeyDir, 'certs', 'tci-signing.key.pem'))).toBe(false);
     const noKeyCfg = JSON.parse(fs.readFileSync(path.join(noKeyDir, 'tci.config.json'), 'utf8'));
     expect(noKeyCfg.sign).toBeUndefined();
+  });
+
+  it('auto-patches legacy vite.config.ts and Cargo.toml in dev/upgrade to prevent Windows EBUSY and blank devUrl', () => {
+    const instDir = makeTempDir('tci-cli-dev-guard-');
+    const vitePath = path.join(instDir, 'vite.config.ts');
+    fs.writeFileSync(
+      vitePath,
+      "import { defineConfig } from 'vite';\nexport default defineConfig({\n  server: {\n    port: 1421,\n    strictPort: true,\n  },\n});\n",
+      'utf8'
+    );
+    expect(ensureViteDevWatchIgnored(instDir)).toBe(true);
+    const patchedVite = fs.readFileSync(vitePath, 'utf8');
+    expect(patchedVite).toContain('src-tauri(?:[\\\\/]|$)');
+    expect(patchedVite).toContain('**/src-tauri/**');
+    expect(ensureViteDevWatchIgnored(instDir)).toBe(false);
+
+    fs.mkdirSync(path.join(instDir, 'src-tauri'), { recursive: true });
+    const cargoPath = path.join(instDir, 'src-tauri', 'Cargo.toml');
+    fs.writeFileSync(
+      cargoPath,
+      '[package]\nname = "x"\nversion = "0.1.0"\n[dependencies]\ntauri = { version = "2", features = ["wry", "custom-protocol"] }\n',
+      'utf8'
+    );
+    expect(ensureCargoCustomProtocolFeature(instDir)).toBe(true);
+    const patchedCargo = fs.readFileSync(cargoPath, 'utf8');
+    expect(patchedCargo).toContain('features = ["wry"]');
+    expect(patchedCargo).toContain('[features]\ndefault = ["custom-protocol"]');
+    expect(ensureCargoCustomProtocolFeature(instDir)).toBe(false);
   });
 });

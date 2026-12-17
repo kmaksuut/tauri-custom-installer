@@ -6,7 +6,14 @@ export default defineConfig({
     port: 1422,
     strictPort: true,
     watch: {
-      ignored: ['**/src-tauri/**', '**/.tci/**', '**/.payload_staging/**'],
+      ignored: [
+        '**/src-tauri/**',
+        '**/.tci/**',
+        '**/.payload_staging/**',
+        /[\\/]src-tauri(?:[\\/]|$)/,
+        /[\\/]\.tci(?:[\\/]|$)/,
+        /[\\/]\.payload_staging(?:[\\/]|$)/,
+      ],
     },
   },
 });

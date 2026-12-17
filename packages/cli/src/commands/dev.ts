@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import { detectAppConfig, detectPackageManager, resolveProjectRoot } from '../utils/config';
+import {
+  detectAppConfig,
+  detectPackageManager,
+  ensureCargoCustomProtocolFeature,
+  ensureViteDevWatchIgnored,
+  resolveProjectRoot,
+} from '../utils/config';
 import { resolveTauriCliCommand, runProcess } from '../utils/exec';
 
 export interface DevOptions {
@@ -37,6 +43,16 @@ export async function runDev(options: DevOptions = {}): Promise<void> {
   }
 
   if (options.native || options.tauri) {
+    if (ensureViteDevWatchIgnored(installerDir)) {
+      console.log(
+        pc.gray(`  ℹ Added src-tauri watcher exclusions to vite.config to prevent Windows EBUSY locks.`)
+      );
+    }
+    if (ensureCargoCustomProtocolFeature(installerDir)) {
+      console.log(
+        pc.gray(`  ℹ Updated Cargo.toml [features] so 'tauri dev' loads live HMR URL.`)
+      );
+    }
     const tauriCli = resolveTauriCliCommand([installerDir, cwd]);
     if (!tauriCli) {
       console.error(pc.red('❌ Tauri CLI not found (checked local node_modules/.bin/tauri, PATH, and cargo tauri).'));
