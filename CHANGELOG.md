@@ -5,6 +5,21 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-18
+
+### Fixed
+- **UI Obfuscator & Strict CSP (`packages/cli`, `packages/runtime`)**: Fixed `obfuscator.ts` missing whitespace after `return`, `throw`, `typeof`, `delete`, `void`, `yield`, and `await` when minifying string/JSON tokens, which previously caused syntax errors in bundled SFX UIs. Extracted the runtime bootstrap script into external `packages/runtime/dist/bootstrap.js` for strict `tci://` CSP compliance.
+- **Frameless Transparent Window & Corner Purity (`packages/core`, all templates)**: Set `"shadow": false` across `packages/runtime` and all template `tauri.conf.json` files, disabled Windows DWM shadow/backdrop/corner rounding (`set_shadow(false)`, `DWMSBT_NONE`, `DWMWCP_DONOTROUND`, `DWMWA_COLOR_NONE`) in `packages/core/src/window.rs`, removed frosted `backdrop-blur` and outer `box-shadow`/`shadow-2xl` wrappers, aligned `ElectricBorder` (`pad = 6`) with clamped glow blur (`3.5` / `2.0` / `1.0`), and standardized a pure-transparent `6px` outer margin with `18px` rounded corners across `react`, `nebula-3d`, `svelte`, `vue`, `vanilla`, and `sample-tauri-app`.
+- **Live Dev Mode (`tci dev --tauri`)**: Moved `custom-protocol` to default Cargo features instead of hardcoding it on the `tauri` dependency so `tci dev --tauri` loads the live Vite `devUrl`; added foreground window surfacing (`unminimize`, `show`, `center`, topmost pulse, `set_focus`) in `packages/core/src/window.rs` so the installer window appears above the terminal on launch.
+- **Windows Vite `EBUSY` Watcher Crash**: Added `server.watch.ignored` (regex + string rules for `src-tauri`, `target`, `.payload_staging`, `dist`) to all template `vite.config.ts` files and auto-injected `ensureViteDevWatchIgnored()` / `ensureCargoCustomProtocolFeature()` in `tci dev --tauri` and `tci upgrade`.
+- **Template Switching & Cleanup (`tci init --force` / `--reset-ui`)**: Cleaned stale `src/`, `postcss.config.*`, `tailwind.config.*`, and `node_modules/.vite` caches when switching templates so leftover framework configs do not break the newly initialized template. Also fixed truncation in `StepIndicator.tsx` (`Signed • Rollback`).
+
+### Changed
+- **Automated Signing & Cert CLI DX (`tci init`, `tci build`, `tci cert`)**: `tci init` now automatically generates Hybrid Ed25519 + ML-DSA-65 SFX V4 keys into `./installer/certs/` by default (`--no-keygen`, `--no-hybrid` opt-outs); local `tci build` auto-generates keys via `--auto-keygen` (or defaults locally while staying strict in CI); `tci cert keygen` / `generate` support `--write-config` / `--no-write-config` and `--force`; CLI commands now resolve parent project root cleanly even when invoked inside `./installer/`.
+
+### Dependencies
+- Upgraded Rust dependencies in `packages/core/Cargo.toml` and `Cargo.lock`: `dirs` to `7.0.0`, `zstd` to `0.14.5`, and `windows-sys` to `0.101.0`.
+
 ## [0.4.1] - 2026-12-17
 
 ### Changed

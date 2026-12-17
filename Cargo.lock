@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "sample-tauri-app-installer"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-custom-installer-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "dirs",
  "ed25519-dalek",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-custom-installer-template-nebula-3d"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-custom-installer-template-react"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3464,7 +3464,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-custom-installer-template-svelte"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3475,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-custom-installer-template-vanilla"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-custom-installer-template-vue"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "tci-runtime"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "serde",
  "serde_json",

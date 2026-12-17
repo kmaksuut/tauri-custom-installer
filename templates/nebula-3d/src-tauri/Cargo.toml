@@ -1,6 +1,6 @@
 [package]
 name = "tauri-custom-installer-template-nebula-3d"
-version = "0.4.1"
+version = "0.4.2"
 description = "Nebula 3D Spatial custom installer built with Tauri v2, React, and Three.js shaders"
 edition = "2021"
 
