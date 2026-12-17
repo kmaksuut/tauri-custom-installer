@@ -124,7 +124,7 @@ export const StepIndicator: FC<StepIndicatorProps> = ({
       {/* Bottom Cryptographic Trust Pill */}
       <div className="px-2.5 py-2 rounded-xl bg-white/[0.025] border border-white/[0.07] flex items-center gap-2 text-[10px] text-slate-400">
         <Lock size={12} className="text-emerald-400 shrink-0" />
-        <span className="truncate font-mono">Signed SFX • Rollback</span>
+        <span className="truncate font-mono">Signed • Rollback</span>
       </div>
     </aside>
   );

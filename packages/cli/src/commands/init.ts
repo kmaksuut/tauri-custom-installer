@@ -456,6 +456,10 @@ export async function runInit(options: InitOptions): Promise<void> {
     process.exit(1);
   }
 
+  if (options.force && fs.existsSync(path.join(targetDir, 'src'))) {
+    fs.rmSync(path.join(targetDir, 'src'), { recursive: true, force: true });
+  }
+
   copyDirSync(templateDir, targetDir);
 
   // Write root tci.config.json (single source of truth)

@@ -98,6 +98,15 @@ pub fn apply_window_style<R: Runtime>(app: &tauri::AppHandle<R>, show_frame: boo
                 }
             }
         }
+
+        // Bring the frameless installer window above the launching terminal/IDE on startup
+        // (brief topmost pulse defeats Windows focus-stealing lock without staying pinned).
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.center();
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_always_on_top(false);
+        let _ = window.set_focus();
     }
     #[cfg(not(target_os = "windows"))]
     {

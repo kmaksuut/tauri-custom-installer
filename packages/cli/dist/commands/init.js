@@ -400,6 +400,9 @@ async function runInit(options) {
         console.error(picocolors_1.default.gray(`Available templates: ${exports.AVAILABLE_TEMPLATES.join(', ')}`));
         process.exit(1);
     }
+    if (options.force && node_fs_1.default.existsSync(node_path_1.default.join(targetDir, 'src'))) {
+        node_fs_1.default.rmSync(node_path_1.default.join(targetDir, 'src'), { recursive: true, force: true });
+    }
     copyDirSync(templateDir, targetDir);
     // Write root tci.config.json (single source of truth)
     const tciConfigPath = node_path_1.default.join(cwd, 'tci.config.json');
