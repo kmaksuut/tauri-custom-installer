@@ -21,10 +21,10 @@ bunx tci dev
 # 3b. Preview real native Windows window in safe dry-run sandbox (TCI_DRY_RUN=1 -> HKCU\Software\tci-sandbox)
 bunx tci dev --tauri
 
-# 4. Generate publisher signing keypair (mandatory for release builds; use --hybrid for V4 PQ)
-bunx tci cert keygen [--hybrid]
+# 4. Generate/rotate publisher signing keypair (tci init & local tci build auto-provision Hybrid V4 keys)
+bunx tci cert keygen [--hybrid] [--force]
 
-# 5. Build standalone Windows Setup.exe and verify its SFX V3/V4 signature & runtime pin
+# 5. Build standalone Windows Setup.exe (works from project root or ./installer) & verify signature
 bunx tci build
 bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ```
@@ -53,7 +53,7 @@ bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ## Templates
 
 - `templates/react` (port `1421`): React 19 + Tailwind CSS + ElectricBorder / SpotlightCard / AuroraBackground
-- `templates/nebula-3d` (port `1421`, aliases `3d`, `nebula`, `spatial`, `three`, `futuristic-3d`): Three.js GLSL Shaders + Spatial Glass + Web Audio SFX
+- `templates/nebula-3d` (port `1421`, aliases `3d`, `nebula`, `spatial`, `three`, `futuristic-3d`): Three.js GLSL Shaders + Solid Spatial Console + Web Audio SFX
 - `templates/vanilla` (port `1422`): Zero-framework TypeScript/HTML/CSS
 - `templates/svelte` (port `1423`): Svelte 5 Runes (`$state`)
 - `templates/vue` (port `1424`): Vue 3 Composition API (`<script setup lang="ts">`)

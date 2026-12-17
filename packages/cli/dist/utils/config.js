@@ -5,6 +5,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.defineConfig = defineConfig;
 exports.detectPackageManager = detectPackageManager;
+exports.resolveProjectRoot = resolveProjectRoot;
+exports.ensureProjectGitignore = ensureProjectGitignore;
+exports.mergeTciConfigSign = mergeTciConfigSign;
+exports.upsertTciConfigCertificate = upsertTciConfigCertificate;
 exports.detectAppConfig = detectAppConfig;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
@@ -39,6 +43,95 @@ function detectPackageManager(cwd = process.cwd()) {
         curr = parent;
     }
     return 'npm';
+}
+/**
+ * Resolves the workspace root directory containing `tci.config.json` or `installer/`.
+ * If invoked from inside `./installer`, automatically walks up to the parent directory.
+ */
+function resolveProjectRoot(cwd = process.cwd()) {
+    const resolved = node_path_1.default.resolve(cwd);
+    if (node_fs_1.default.existsSync(node_path_1.default.join(resolved, 'tci.config.json')) ||
+        node_fs_1.default.existsSync(node_path_1.default.join(resolved, 'installer'))) {
+        return { projectRoot: resolved, resolvedFromParent: false };
+    }
+    const parent = node_path_1.default.dirname(resolved);
+    if (parent !== resolved &&
+        (node_fs_1.default.existsSync(node_path_1.default.join(parent, 'tci.config.json')) ||
+            (node_path_1.default.basename(resolved).toLowerCase() === 'installer' &&
+                node_fs_1.default.existsSync(node_path_1.default.join(parent, 'installer'))))) {
+        return { projectRoot: parent, resolvedFromParent: true };
+    }
+    return { projectRoot: resolved, resolvedFromParent: false };
+}
+/**
+ * Ensures `.gitignore` in the project root excludes temporary installer staging files
+ * and private signing secrets (`certs/`, `*.key.pem`, `*.seed.hex`, `*.pfx`).
+ */
+function ensureProjectGitignore(cwd) {
+    const gitignorePath = node_path_1.default.join(cwd, '.gitignore');
+    const existing = node_fs_1.default.existsSync(gitignorePath) ? node_fs_1.default.readFileSync(gitignorePath, 'utf8') : '';
+    const additions = [];
+    for (const entry of [
+        '.tci/',
+        'installer/.payload_staging/',
+        'installer/src-tauri/payload/',
+        'certs/',
+        '*.pfx',
+        '*.p12',
+        '*.key',
+        '*.key.pem',
+        '*.seed.hex',
+    ]) {
+        if (!existing.includes(entry)) {
+            additions.push(entry);
+        }
+    }
+    if (additions.length > 0) {
+        const prefix = existing.trimEnd();
+        const content = prefix.length > 0 ? `${prefix}\n${additions.join('\n')}\n` : `${additions.join('\n')}\n`;
+        node_fs_1.default.writeFileSync(gitignorePath, content, 'utf8');
+    }
+}
+/**
+ * Merges `sign` configuration fields into `<projectRoot>/tci.config.json` when present.
+ * Returns true if `tci.config.json` existed and was updated.
+ */
+function mergeTciConfigSign(projectRoot, signPatch) {
+    const tciConfigPath = node_path_1.default.join(projectRoot, 'tci.config.json');
+    if (!node_fs_1.default.existsSync(tciConfigPath)) {
+        return false;
+    }
+    const raw = JSON.parse(node_fs_1.default.readFileSync(tciConfigPath, 'utf8'));
+    raw.sign = {
+        ...(raw.sign || {}),
+        ...signPatch,
+    };
+    node_fs_1.default.writeFileSync(tciConfigPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+    return true;
+}
+/**
+ * Appends or updates a pinned certificate entry in `<projectRoot>/tci.config.json` `certificates[]`.
+ * Returns true if `tci.config.json` existed and was updated.
+ */
+function upsertTciConfigCertificate(projectRoot, certEntry) {
+    const tciConfigPath = node_path_1.default.join(projectRoot, 'tci.config.json');
+    if (!node_fs_1.default.existsSync(tciConfigPath)) {
+        return false;
+    }
+    const raw = JSON.parse(node_fs_1.default.readFileSync(tciConfigPath, 'utf8'));
+    const list = Array.isArray(raw.certificates) ? [...raw.certificates] : [];
+    const normalizedPath = certEntry.path.replace(/\\/g, '/');
+    const idx = list.findIndex((c) => c.path.replace(/\\/g, '/') === normalizedPath);
+    const nextEntry = { ...certEntry, path: normalizedPath };
+    if (idx >= 0) {
+        list[idx] = nextEntry;
+    }
+    else {
+        list.push(nextEntry);
+    }
+    raw.certificates = list;
+    node_fs_1.default.writeFileSync(tciConfigPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+    return true;
 }
 function detectAppConfig(cwd = process.cwd()) {
     let appName = 'MyTauriApp';

@@ -9,10 +9,12 @@ const MAIN_ICON_RESOURCE_ID: usize = 32512;
 
 /// Applies per-window native styling after the main window is created.
 ///
-/// * `show_frame == false` (default): removes the 1px DWM border drawn around
-///   frameless windows (the white/grey outer outline) while keeping the shadow
-///   and rounded corners.
-/// * `show_frame == true`: restores the system default border color.
+/// * `show_frame == false` (default): removes the 1px DWM border and top
+///   white line (`set_shadow(false)`), disables Windows 11 DWM rounded corner
+///   rims (`DWMWCP_DONOTROUND`) and glass/Mica system backdrops (`DWMSBT_NONE`)
+///   so only the user's custom HTML/CSS frontend renders cleanly.
+/// * `show_frame == true`: restores the system default shadow, border color,
+///   and corner preference.
 /// * Propagates the icon embedded in the running executable to the window
 ///   (title bar / taskbar / Alt-Tab) so setup and uninstall windows show the logo.
 pub fn apply_window_style<R: Runtime>(app: &tauri::AppHandle<R>, show_frame: bool) {
@@ -24,13 +26,23 @@ pub fn apply_window_style<R: Runtime>(app: &tauri::AppHandle<R>, show_frame: boo
             LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, WM_SETICON,
         };
 
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_DEFAULT: u32 = 0;
+        const DWMWCP_DONOTROUND: u32 = 1;
         const DWMWA_BORDER_COLOR: u32 = 34;
         const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
         const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+        const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+        const DWMSBT_NONE: u32 = 1;
 
         let Some(window) = app.get_webview_window("main") else {
             return;
         };
+
+        // Disable native DWM shadow on frameless windows so Tauri v2 does not
+        // extend a 1px non-client top frame (`cyTopHeight = 1` white line).
+        let _ = window.set_shadow(show_frame);
+
         let Ok(hwnd) = window.hwnd() else {
             return;
         };
@@ -41,7 +53,14 @@ pub fn apply_window_style<R: Runtime>(app: &tauri::AppHandle<R>, show_frame: boo
         } else {
             DWMWA_COLOR_NONE
         };
-        // Best effort: unsupported on Windows 10 (ignored silently).
+        let corner_pref: u32 = if show_frame {
+            DWMWCP_DEFAULT
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let backdrop_none: u32 = DWMSBT_NONE;
+
+        // Best effort: unsupported attributes on older Windows builds are ignored silently.
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd_raw,
@@ -49,6 +68,20 @@ pub fn apply_window_style<R: Runtime>(app: &tauri::AppHandle<R>, show_frame: boo
                 &color as *const u32 as *const core::ffi::c_void,
                 std::mem::size_of::<u32>() as u32,
             );
+            let _ = DwmSetWindowAttribute(
+                hwnd_raw,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if !show_frame {
+                let _ = DwmSetWindowAttribute(
+                    hwnd_raw,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &backdrop_none as *const u32 as *const core::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
 
             let hinst = GetModuleHandleW(std::ptr::null());
             for (kind, size) in [(ICON_BIG, 32), (ICON_SMALL, 16)] {

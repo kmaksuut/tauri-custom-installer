@@ -2,8 +2,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
+import {
+  ensureProjectGitignore,
+  mergeTciConfigSign,
+  resolveProjectRoot,
+  type TciUserConfig,
+  upsertTciConfigCertificate,
+} from '../utils/config';
 import { tryExecOutput } from '../utils/exec';
 import {
+  deriveMlDsa65FromSeedHex,
+  extractRawEd25519PublicKey,
   generateEd25519Keypair,
   generateHybridKeypair,
   inspectRuntimePinnedPubkey,
@@ -16,6 +25,29 @@ export interface CertCommandOptions {
   store?: string;
   scope?: string;
   hybrid?: boolean;
+  writeConfig?: boolean;
+  force?: boolean;
+}
+
+export interface ProvisionSigningKeysOptions {
+  projectRoot: string;
+  outDir?: string;
+  hybrid?: boolean;
+  writeConfig?: boolean;
+  force?: boolean;
+  reuseExisting?: boolean;
+}
+
+export interface ProvisionSigningKeysResult {
+  keyPath: string;
+  pubPath: string;
+  publicKeyHex: string;
+  pqSeedPath?: string;
+  pqPubShaPath?: string;
+  mlDsa65PublicKeySha256Hex?: string;
+  signConfig: NonNullable<TciUserConfig['sign']>;
+  created: boolean;
+  configUpdated: boolean;
 }
 
 export interface ParsedCertInfo {
@@ -223,113 +255,199 @@ export function generateDevCertificate(
   return { cerPath, keyPath, sha256Thumbprint };
 }
 
+export function provisionSigningKeys(
+  options: ProvisionSigningKeysOptions
+): ProvisionSigningKeysResult {
+  const projectRoot = path.resolve(options.projectRoot);
+  const outDir = path.resolve(projectRoot, options.outDir || './certs');
+  const hybrid = options.hybrid !== false;
+  const keyPath = path.join(outDir, 'tci-signing.key.pem');
+  const pubPath = path.join(outDir, 'tci-signing.pub.hex');
+  const pqSeedPath = path.join(outDir, 'tci-signing-mldsa65.seed.hex');
+  const pqPubShaPath = path.join(outDir, 'tci-signing-mldsa65.pub.sha256');
+
+  const hasExistingEd = fs.existsSync(keyPath);
+  const hasExistingPq = fs.existsSync(pqSeedPath);
+
+  let publicKeyHex: string;
+  let mlDsa65PublicKeySha256Hex: string | undefined;
+  let created = false;
+
+  if (hasExistingEd && !options.force) {
+    if (!options.reuseExisting) {
+      throw new Error(
+        `Signing key already exists at ${keyPath}. Pass --force to overwrite existing publisher keys.`
+      );
+    }
+    const pem = fs.readFileSync(keyPath, 'utf8');
+    publicKeyHex = extractRawEd25519PublicKey(pem).toString('hex').toLowerCase();
+    if (!fs.existsSync(pubPath)) {
+      fs.writeFileSync(pubPath, `${publicKeyHex}\n`, 'utf8');
+    }
+    if (hybrid) {
+      if (hasExistingPq) {
+        const seedHex = fs.readFileSync(pqSeedPath, 'utf8').trim();
+        mlDsa65PublicKeySha256Hex = deriveMlDsa65FromSeedHex(seedHex).publicKeySha256Hex;
+      } else {
+        const pqKp = generateHybridKeypair();
+        mlDsa65PublicKeySha256Hex = pqKp.mlDsa65PublicKeySha256Hex;
+        fs.writeFileSync(pqSeedPath, `${pqKp.mlDsa65SeedHex}\n`, { encoding: 'utf8', mode: 0o600 });
+        created = true;
+      }
+      if (mlDsa65PublicKeySha256Hex && !fs.existsSync(pqPubShaPath)) {
+        fs.writeFileSync(pqPubShaPath, `${mlDsa65PublicKeySha256Hex}\n`, 'utf8');
+      }
+    }
+  } else {
+    fs.mkdirSync(outDir, { recursive: true });
+    if (hybrid) {
+      const kp = generateHybridKeypair();
+      publicKeyHex = kp.publicKeyHex;
+      mlDsa65PublicKeySha256Hex = kp.mlDsa65PublicKeySha256Hex;
+      fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
+      // Store ONLY the 32-byte (64-hex) FIPS 204 ML-DSA-65 seed, never the 4 KB expanded key
+      fs.writeFileSync(pqSeedPath, `${kp.mlDsa65SeedHex}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(pqPubShaPath, `${kp.mlDsa65PublicKeySha256Hex}\n`, 'utf8');
+    } else {
+      const kp = generateEd25519Keypair();
+      publicKeyHex = kp.publicKeyHex;
+      fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
+    }
+    created = true;
+  }
+
+  const signConfig: NonNullable<TciUserConfig['sign']> = {
+    ed25519PrivateKeyPath: path.relative(projectRoot, keyPath).replace(/\\/g, '/'),
+    ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
+    ed25519PublicKeyHex: publicKeyHex,
+    ...(mlDsa65PublicKeySha256Hex
+      ? {
+          mlDsa65SeedPath: path.relative(projectRoot, pqSeedPath).replace(/\\/g, '/'),
+          mlDsa65SeedEnv: 'TCI_SIGNING_MLDSA65_SEED',
+          mlDsa65PublicKeySha256: mlDsa65PublicKeySha256Hex,
+        }
+      : {}),
+  };
+
+  if (fs.existsSync(path.join(projectRoot, 'tci.config.json')) || fs.existsSync(path.join(projectRoot, '.gitignore'))) {
+    ensureProjectGitignore(projectRoot);
+  }
+
+  const configUpdated = options.writeConfig !== false ? mergeTciConfigSign(projectRoot, signConfig) : false;
+
+  return {
+    keyPath,
+    pubPath,
+    publicKeyHex,
+    pqSeedPath: mlDsa65PublicKeySha256Hex ? pqSeedPath : undefined,
+    pqPubShaPath: mlDsa65PublicKeySha256Hex ? pqPubShaPath : undefined,
+    mlDsa65PublicKeySha256Hex,
+    signConfig,
+    created,
+    configUpdated,
+  };
+}
+
 export async function runCert(
   action = 'check',
   target?: string,
   options: CertCommandOptions = {}
 ): Promise<void> {
   const mode = action.toLowerCase();
+  const { projectRoot, resolvedFromParent } = resolveProjectRoot(process.cwd());
+  if (resolvedFromParent && mode !== 'verify') {
+    console.log(pc.gray(`  ℹ Detected project root at parent directory: ${projectRoot}`));
+  }
+
+  const resolveCertOutDir = (): string => {
+    if (!options.outDir || options.outDir === './certs') {
+      return path.resolve(projectRoot, './certs');
+    }
+    return path.resolve(process.cwd(), options.outDir);
+  };
 
   if (mode === 'generate') {
-    const outDir = path.resolve(process.cwd(), options.outDir || './certs');
+    const outDir = resolveCertOutDir();
     const subject = options.subject || 'Tauri Custom Installer Dev';
     const generated = generateDevCertificate(outDir, subject);
+    ensureProjectGitignore(projectRoot);
+
+    const store = (options.store as 'Root' | 'TrustedPublisher' | 'CA' | 'My') || 'TrustedPublisher';
+    const scope = (options.scope as 'currentUser' | 'localMachine') || 'currentUser';
+    const certEntry = {
+      path: path.relative(projectRoot, generated.cerPath).replace(/\\/g, '/'),
+      store,
+      scope,
+      sha256Thumbprint: generated.sha256Thumbprint,
+    };
+    const configUpdated =
+      options.writeConfig === true ? upsertTciConfigCertificate(projectRoot, certEntry) : false;
 
     console.log(pc.green('\n✔ Self-signed development certificate generated:\n'));
     console.log(`  Certificate (.cer): ${pc.cyan(generated.cerPath)}`);
     console.log(`  Private Key (.pem): ${pc.yellow(generated.keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
     console.log(`  SHA-256 Thumbprint: ${pc.white(generated.sha256Thumbprint)}`);
-    console.log(pc.cyan('\nExample tci.config.json entry (bundles & pins cert into installer):\n'));
-    console.log(
-      JSON.stringify(
-        {
-          certificates: [
-            {
-              path: path.relative(process.cwd(), generated.cerPath).replace(/\\/g, '/'),
-              store: options.store || 'TrustedPublisher',
-              scope: options.scope || 'currentUser',
-              sha256Thumbprint: generated.sha256Thumbprint,
-            },
-          ],
-        },
-        null,
-        2
-      )
-    );
+    if (configUpdated) {
+      console.log(pc.green(`  ✔ Added certificate pin entry to tci.config.json (certificates[])`));
+    } else {
+      console.log(pc.cyan('\ntci.config.json entry (or re-run with --write-config to add automatically):\n'));
+      console.log(JSON.stringify({ certificates: [certEntry] }, null, 2));
+    }
     return;
   }
 
   if (mode === 'keygen') {
-    const outDir = path.resolve(process.cwd(), options.outDir || './certs');
-    fs.mkdirSync(outDir, { recursive: true });
-    const keyPath = path.join(outDir, 'tci-signing.key.pem');
-    const pubPath = path.join(outDir, 'tci-signing.pub.hex');
+    const isHybrid = Boolean(options.hybrid);
+    const outDirArg = resolveCertOutDir();
 
-    if (options.hybrid) {
-      const kp = generateHybridKeypair();
-      const pqSeedPath = path.join(outDir, 'tci-signing-mldsa65.seed.hex');
-      const pqPubShaPath = path.join(outDir, 'tci-signing-mldsa65.pub.sha256');
-      fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
-      fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
-      // Store ONLY the 32-byte (64-hex) FIPS 204 ML-DSA-65 seed, never the 4 KB expanded key
-      fs.writeFileSync(pqSeedPath, `${kp.mlDsa65SeedHex}\n`, { encoding: 'utf8', mode: 0o600 });
-      fs.writeFileSync(pqPubShaPath, `${kp.mlDsa65PublicKeySha256Hex}\n`, 'utf8');
+    let result: ProvisionSigningKeysResult;
+    try {
+      result = provisionSigningKeys({
+        projectRoot,
+        outDir: outDirArg,
+        hybrid: isHybrid,
+        writeConfig: options.writeConfig !== false,
+        force: Boolean(options.force),
+        reuseExisting: false,
+      });
+    } catch (err) {
+      console.error(pc.red(`❌ ${err instanceof Error ? err.message : String(err)}`));
+      process.exit(1);
+    }
 
+    if (isHybrid && result.pqSeedPath && result.pqPubShaPath && result.mlDsa65PublicKeySha256Hex) {
       console.log(
         pc.green('\n✔ Hybrid Ed25519 + FIPS 204 ML-DSA-65 SFX V4 signing keys generated:\n')
       );
-      console.log(`  Ed25519 Private Key (.pem):    ${pc.yellow(keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
-      console.log(`  Ed25519 Public Key (.hex):     ${pc.cyan(pubPath)}`);
-      console.log(`  ML-DSA-65 Seed (32B .hex):     ${pc.yellow(pqSeedPath)} ${pc.gray('(do NOT commit to git!)')}`);
-      console.log(`  ML-DSA-65 Pub SHA-256 (.sha256): ${pc.cyan(pqPubShaPath)}`);
-      console.log(`  Ed25519 Pubkey Hex:            ${pc.white(kp.publicKeyHex)}`);
-      console.log(`  ML-DSA-65 Pubkey SHA-256:      ${pc.white(kp.mlDsa65PublicKeySha256Hex)}`);
+      console.log(`  Ed25519 Private Key (.pem):    ${pc.yellow(result.keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
+      console.log(`  Ed25519 Public Key (.hex):     ${pc.cyan(result.pubPath)}`);
+      console.log(`  ML-DSA-65 Seed (32B .hex):     ${pc.yellow(result.pqSeedPath)} ${pc.gray('(do NOT commit to git!)')}`);
+      console.log(`  ML-DSA-65 Pub SHA-256 (.sha256): ${pc.cyan(result.pqPubShaPath)}`);
+      console.log(`  Ed25519 Pubkey Hex:            ${pc.white(result.publicKeyHex)}`);
+      console.log(`  ML-DSA-65 Pubkey SHA-256:      ${pc.white(result.mlDsa65PublicKeySha256Hex)}`);
+      if (result.configUpdated) {
+        console.log(pc.green(`  ✔ Updated tci.config.json ("sign") and .gitignore automatically`));
+      }
       console.log(pc.cyan('\nRuntime pinning & build configuration:\n'));
-      console.log(`  TCI_TRUSTED_PUBKEY_HEX=${kp.publicKeyHex}`);
-      console.log(`  TCI_TRUSTED_PQ_PUBKEY_SHA256=${kp.mlDsa65PublicKeySha256Hex}`);
+      console.log(`  TCI_TRUSTED_PUBKEY_HEX=${result.publicKeyHex}`);
+      console.log(`  TCI_TRUSTED_PQ_PUBKEY_SHA256=${result.mlDsa65PublicKeySha256Hex}`);
       console.log(`  TCI_REQUIRE_HYBRID=1`);
-      console.log(
-        JSON.stringify(
-          {
-            sign: {
-              ed25519PrivateKeyPath: path.relative(process.cwd(), keyPath).replace(/\\/g, '/'),
-              ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
-              ed25519PublicKeyHex: kp.publicKeyHex,
-              mlDsa65SeedPath: path.relative(process.cwd(), pqSeedPath).replace(/\\/g, '/'),
-              mlDsa65SeedEnv: 'TCI_SIGNING_MLDSA65_SEED',
-              mlDsa65PublicKeySha256: kp.mlDsa65PublicKeySha256Hex,
-            },
-          },
-          null,
-          2
-        )
-      );
+      console.log(JSON.stringify({ sign: result.signConfig }, null, 2));
       return;
     }
 
-    const kp = generateEd25519Keypair();
-    fs.writeFileSync(keyPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
-    fs.writeFileSync(pubPath, `${kp.publicKeyHex}\n`, 'utf8');
-
     console.log(pc.green('\n✔ Ed25519 SFX V3 publisher signing keypair generated:\n'));
-    console.log(`  Private Key (.pem): ${pc.yellow(keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
-    console.log(`  Public Key (.hex):  ${pc.cyan(pubPath)}`);
-    console.log(`  Ed25519 Pubkey Hex: ${pc.white(kp.publicKeyHex)}`);
+    console.log(`  Private Key (.pem): ${pc.yellow(result.keyPath)} ${pc.gray('(do NOT commit to git!)')}`);
+    console.log(`  Public Key (.hex):  ${pc.cyan(result.pubPath)}`);
+    console.log(`  Ed25519 Pubkey Hex: ${pc.white(result.publicKeyHex)}`);
+    if (result.configUpdated) {
+      console.log(pc.green(`  ✔ Updated tci.config.json ("sign") and .gitignore automatically`));
+    }
     console.log(pc.cyan('\nRuntime pinning & build configuration:\n'));
-    console.log(`  TCI_TRUSTED_PUBKEY_HEX=${kp.publicKeyHex}`);
-    console.log(
-      JSON.stringify(
-        {
-          sign: {
-            ed25519PrivateKeyPath: path.relative(process.cwd(), keyPath).replace(/\\/g, '/'),
-            ed25519PrivateKeyEnv: 'TCI_SIGNING_PRIVATE_KEY',
-            ed25519PublicKeyHex: kp.publicKeyHex,
-          },
-        },
-        null,
-        2
-      )
-    );
+    console.log(`  TCI_TRUSTED_PUBKEY_HEX=${result.publicKeyHex}`);
+    console.log(JSON.stringify({ sign: result.signConfig }, null, 2));
     return;
   }
 
@@ -340,9 +458,11 @@ export async function runCert(
       );
       process.exit(1);
     }
-    const absTarget = path.resolve(process.cwd(), target);
+    const cwdTarget = path.resolve(process.cwd(), target);
+    const rootTarget = path.resolve(projectRoot, target);
+    const absTarget = fs.existsSync(cwdTarget) ? cwdTarget : rootTarget;
     if (!fs.existsSync(absTarget)) {
-      console.error(pc.red(`❌ File not found: ${absTarget}`));
+      console.error(pc.red(`❌ File not found: ${cwdTarget}`));
       process.exit(1);
     }
 

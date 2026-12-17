@@ -3,13 +3,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.AVAILABLE_TEMPLATES = void 0;
+exports.AVAILABLE_TEMPLATES = exports.ensureProjectGitignore = void 0;
 exports.normalizeTemplateName = normalizeTemplateName;
 exports.getCliRootDir = getCliRootDir;
 exports.getCliPackageVersion = getCliPackageVersion;
 exports.findDirUpwards = findDirUpwards;
 exports.resolveTemplateDir = resolveTemplateDir;
-exports.ensureProjectGitignore = ensureProjectGitignore;
 exports.ensureRootPackageScripts = ensureRootPackageScripts;
 exports.writeInstallerAgentsMd = writeInstallerAgentsMd;
 exports.syncInstallerMetadataAndSdk = syncInstallerMetadataAndSdk;
@@ -20,6 +19,8 @@ const node_path_1 = __importDefault(require("node:path"));
 const node_readline_1 = __importDefault(require("node:readline"));
 const picocolors_1 = __importDefault(require("picocolors"));
 const config_1 = require("../utils/config");
+Object.defineProperty(exports, "ensureProjectGitignore", { enumerable: true, get: function () { return config_1.ensureProjectGitignore; } });
+const cert_1 = require("./cert");
 exports.AVAILABLE_TEMPLATES = [
     'react',
     'nebula-3d',
@@ -133,32 +134,7 @@ function resolveTemplateDir(cwd, template) {
     return (findDirUpwards(__dirname, node_path_1.default.join('templates', template)) ||
         findDirUpwards(cwd, node_path_1.default.join('templates', template)));
 }
-function ensureProjectGitignore(cwd) {
-    const gitignorePath = node_path_1.default.join(cwd, '.gitignore');
-    if (!node_fs_1.default.existsSync(gitignorePath)) {
-        return;
-    }
-    const gi = node_fs_1.default.readFileSync(gitignorePath, 'utf8');
-    const additions = [];
-    for (const entry of [
-        '.tci/',
-        'installer/.payload_staging/',
-        'installer/src-tauri/payload/',
-        'certs/',
-        '*.pfx',
-        '*.p12',
-        '*.key',
-        '*.key.pem',
-        '*.seed.hex',
-    ]) {
-        if (!gi.includes(entry)) {
-            additions.push(entry);
-        }
-    }
-    if (additions.length > 0) {
-        node_fs_1.default.writeFileSync(gitignorePath, `${gi.trimEnd()}\n${additions.join('\n')}\n`);
-    }
-}
+// (ensureProjectGitignore re-exported from ../utils/config above)
 function ensureRootPackageScripts(cwd) {
     const rootPkgPath = node_path_1.default.join(cwd, 'package.json');
     if (!node_fs_1.default.existsSync(rootPkgPath)) {
@@ -443,7 +419,24 @@ async function runInit(options) {
         };
         node_fs_1.default.writeFileSync(tciConfigPath, JSON.stringify(tciConfig, null, 2));
     }
-    ensureProjectGitignore(cwd);
+    (0, config_1.ensureProjectGitignore)(cwd);
+    let provisionedHybrid = false;
+    if (options.keygen !== false) {
+        const useHybrid = options.hybrid !== false;
+        provisionedHybrid = useHybrid;
+        const keys = (0, cert_1.provisionSigningKeys)({
+            projectRoot: cwd,
+            outDir: './certs',
+            hybrid: useHybrid,
+            writeConfig: true,
+            force: Boolean(options.force),
+            reuseExisting: true,
+        });
+        const modeLabel = keys.mlDsa65PublicKeySha256Hex
+            ? 'Hybrid Ed25519 + ML-DSA-65 (SFX V4)'
+            : 'Ed25519 (SFX V3)';
+        console.log(picocolors_1.default.green(`✔ Configured ${modeLabel} publisher signing keys in ./certs & tci.config.json`));
+    }
     syncInstallerMetadataAndSdk(cwd, targetDir, appConfig, true);
     writeInstallerAgentsMd(targetDir, template);
     if (ensureRootPackageScripts(cwd)) {
@@ -458,7 +451,7 @@ async function runInit(options) {
     console.log(`  1. ${picocolors_1.default.bold(`cd installer && ${installCmd}`)}`);
     console.log(`  2. ${picocolors_1.default.bold(`${runCmd} installer:dev`)} (browser HMR preview with mock simulator)`);
     console.log(`     ${picocolors_1.default.gray('or')} ${picocolors_1.default.bold(`${execCmd} tci dev --tauri`)} (native Tauri window in TCI_DRY_RUN=1 sandbox)`);
-    console.log(`  3. ${picocolors_1.default.bold(`${runCmd} installer:build`)} (compile standalone *-Setup.exe)\n`);
+    console.log(`  3. ${picocolors_1.default.bold(`cd .. && ${runCmd} installer:build`)} (compile standalone ${provisionedHybrid ? 'signed V4 Hybrid' : 'signed'} *-Setup.exe)\n`);
 }
 function copyDirSync(src, dest, includeDist = false) {
     node_fs_1.default.mkdirSync(dest, { recursive: true });

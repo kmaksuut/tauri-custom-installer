@@ -4,7 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'bun:test';
-import { generateDevCertificate, parseCertificateFile } from '../src/commands/cert';
+import {
+  generateDevCertificate,
+  parseCertificateFile,
+  provisionSigningKeys,
+} from '../src/commands/cert';
 import {
   resolveAndValidateSigningKey,
   resolveOrBuildRuntimeExecutable,
@@ -14,7 +18,7 @@ import {
 } from '../src/commands/build';
 import { runClean } from '../src/commands/clean';
 import { runWinget } from '../src/commands/winget';
-import { detectAppConfig } from '../src/utils/config';
+import { detectAppConfig, resolveProjectRoot } from '../src/utils/config';
 import {
   escapeCmdBatchArg,
   resolveTauriCliCommand,
@@ -684,5 +688,118 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(() =>
       validatePrivateKeyFileHygiene(path.join(repoRoot, 'package.json'), repoRoot)
     ).toThrow(/tracked by git/i);
+  });
+
+  it('preserves spacing around encoded string helpers after minified keywords like return/throw/typeof', async () => {
+    const uiDir = makeTempDir('tci-cli-obf-min-');
+    const jsPath = path.join(uiDir, 'minified.js');
+    const htmlPath = path.join(uiDir, 'index.html');
+
+    fs.writeFileSync(
+      jsPath,
+      [
+        'export function run(flag){if(flag)return"hello world";throw"should not run"}',
+        'export const t=typeof"abcdef";',
+        'export const has="fooKey"in{fooKey:1};',
+        'export const calc=(a)=>a+/*gap*/+1;',
+        'export const obj={"methodName"(x){return"prefix-"+x}};',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(htmlPath, '<!doctype html><html><head></head><body><div id="root"></div></body></html>');
+
+    const res = obfuscateUiBundleDirectory(uiDir, { seedHex: 'abcdef0123456789abcdef0123456789' });
+    expect(res.stringsEncoded).toBeGreaterThanOrEqual(4);
+
+    const obfJs = fs.readFileSync(jsPath, 'utf8');
+    expect(obfJs).not.toMatch(/\breturn__tci_/);
+    expect(obfJs).not.toMatch(/\bthrow__tci_/);
+    expect(obfJs).not.toMatch(/\btypeof__tci_/);
+
+    const mod = await import(pathToFileURL(jsPath).href);
+    expect(mod.run(true)).toBe('hello world');
+    expect(() => mod.run(false)).toThrow('should not run');
+    expect(mod.t).toBe('string');
+    expect(mod.has).toBe(true);
+    expect(mod.calc(2)).toBe(3);
+    expect(mod.obj.methodName('ok')).toBe('prefix-ok');
+  });
+
+  it('resolves project root from ./installer, auto-wires tci.config.json in keygen & init, and respects --no-keygen', () => {
+    const cliRoot = path.resolve(__dirname, '..');
+    const cliBin = path.join(cliRoot, 'bin', 'tci.js');
+    const projectDir = makeTempDir('tci-cli-autoconfig-');
+    const installerDir = path.join(projectDir, 'installer');
+    fs.mkdirSync(installerDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectDir, 'tci.config.json'),
+      JSON.stringify({ productName: 'AutoConfigApp', version: '1.0.0' }, null, 2)
+    );
+
+    // Parent directory detection from inside ./installer/
+    expect(resolveProjectRoot(projectDir)).toEqual({
+      projectRoot: projectDir,
+      resolvedFromParent: false,
+    });
+    expect(resolveProjectRoot(installerDir)).toEqual({
+      projectRoot: projectDir,
+      resolvedFromParent: true,
+    });
+
+    // provisionSigningKeys updates tci.config.json + .gitignore and refuses overwrite without --force
+    const prov = provisionSigningKeys({
+      projectRoot: projectDir,
+      hybrid: true,
+      writeConfig: true,
+      force: false,
+      reuseExisting: false,
+    });
+    expect(prov.created).toBe(true);
+    expect(prov.configUpdated).toBe(true);
+    const updatedCfg = JSON.parse(fs.readFileSync(path.join(projectDir, 'tci.config.json'), 'utf8'));
+    expect(updatedCfg.sign.ed25519PublicKeyHex).toBe(prov.publicKeyHex);
+    expect(updatedCfg.sign.mlDsa65PublicKeySha256).toBe(prov.mlDsa65PublicKeySha256Hex);
+    const gi = fs.readFileSync(path.join(projectDir, '.gitignore'), 'utf8');
+    expect(gi).toContain('certs/');
+    expect(gi).toContain('*.seed.hex');
+
+    expect(() =>
+      provisionSigningKeys({
+        projectRoot: projectDir,
+        hybrid: true,
+        writeConfig: true,
+        force: false,
+        reuseExisting: false,
+      })
+    ).toThrow(/already exists/i);
+
+    // Verify `tci init --yes` auto-generates hybrid keys + sign block, and `--no-keygen` skips it
+    const autoInitDir = makeTempDir('tci-cli-init-auto-');
+    fs.writeFileSync(
+      path.join(autoInitDir, 'package.json'),
+      JSON.stringify({ name: 'auto-init-app', version: '0.1.0' }, null, 2)
+    );
+    execFileSync('node', [cliBin, 'init', '--template', 'vanilla', '--yes'], {
+      cwd: autoInitDir,
+      encoding: 'utf8',
+    });
+    expect(fs.existsSync(path.join(autoInitDir, 'certs', 'tci-signing.key.pem'))).toBe(true);
+    expect(fs.existsSync(path.join(autoInitDir, 'certs', 'tci-signing-mldsa65.seed.hex'))).toBe(true);
+    const autoCfg = JSON.parse(fs.readFileSync(path.join(autoInitDir, 'tci.config.json'), 'utf8'));
+    expect(autoCfg.sign?.ed25519PublicKeyHex).toMatch(/^[0-9a-f]{64}$/);
+    expect(autoCfg.sign?.mlDsa65PublicKeySha256).toMatch(/^[0-9a-f]{64}$/);
+
+    const noKeyDir = makeTempDir('tci-cli-init-nokey-');
+    fs.writeFileSync(
+      path.join(noKeyDir, 'package.json'),
+      JSON.stringify({ name: 'nokey-app', version: '0.1.0' }, null, 2)
+    );
+    execFileSync('node', [cliBin, 'init', '--template', 'vanilla', '--yes', '--no-keygen'], {
+      cwd: noKeyDir,
+      encoding: 'utf8',
+    });
+    expect(fs.existsSync(path.join(noKeyDir, 'certs', 'tci-signing.key.pem'))).toBe(false);
+    const noKeyCfg = JSON.parse(fs.readFileSync(path.join(noKeyDir, 'tci.config.json'), 'utf8'));
+    expect(noKeyCfg.sign).toBeUndefined();
   });
 });

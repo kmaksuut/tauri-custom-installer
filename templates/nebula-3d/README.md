@@ -1,6 +1,6 @@
-# Nebula 3D Installer Template (Three.js Shaders + Spatial Glass UI)
+# Nebula 3D Installer Template (Three.js Shaders + Spatial Console UI)
 
-An interactive spatial 3D installer built with **Tauri v2**, **React 19**, **Tailwind CSS**, and **Three.js** custom GLSL shaders + physical iridescent materials — complete with zero-dependency procedural Web Audio SFX and graceful software fallbacks.
+An interactive spatial 3D installer built with **Tauri v2**, **React 19**, **Tailwind CSS**, and **Three.js** custom GLSL shaders + physical iridescent materials — complete with crisp opaque dark surfaces (zero OS chrome/glass bleed-through), zero-dependency procedural Web Audio SFX, and graceful software fallbacks.
 
 ## Quick Start
 

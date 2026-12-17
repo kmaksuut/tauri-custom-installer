@@ -218,8 +218,15 @@ function stripCommentsAndEncodeStrings(
         i++;
       }
       i += 2;
-      if (out.length > 0 && isIdentChar(out[out.length - 1])) {
-        out += ' ';
+      if (out.length > 0 && i < code.length) {
+        const lastOut = out[out.length - 1];
+        const nextIn = code[i];
+        if (
+          (isIdentChar(lastOut) && isIdentChar(nextIn)) ||
+          ((lastOut === '+' || lastOut === '-') && lastOut === nextIn)
+        ) {
+          out += ' ';
+        }
       }
       continue;
     }
@@ -318,7 +325,9 @@ function stripCommentsAndEncodeStrings(
       const isModuleSpecifier =
         SKIP_PRECEDING_KEYWORDS.has(prevWord) ||
         (prevChar === '(' && /(?:import|require)\s*\($/.test(out.trimEnd()));
-      const isPropertyKey = nextChar === ':';
+      const isPropertyKey =
+        nextChar === ':' ||
+        (nextChar === '(' && (prevChar === '{' || prevChar === ',' || prevChar === ';'));
       const isDirective = decoded !== null && DIRECTIVE_STRINGS.has(decoded);
 
       if (
@@ -329,7 +338,9 @@ function stripCommentsAndEncodeStrings(
         !isDirective
       ) {
         const idx = encodeEntry(decoded);
-        out += `${helperName}(${idx})`;
+        const needsLeadingSpace = out.length > 0 && isIdentChar(out[out.length - 1]);
+        const needsTrailingSpace = i < code.length && isIdentChar(code[i]);
+        out += `${needsLeadingSpace ? ' ' : ''}${helperName}(${idx})${needsTrailingSpace ? ' ' : ''}`;
       } else {
         out += rawLiteral;
       }

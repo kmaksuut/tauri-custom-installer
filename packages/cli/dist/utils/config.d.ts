@@ -119,4 +119,28 @@ export interface AppConfig {
 }
 export type PackageManager = 'bun' | 'npm' | 'pnpm' | 'yarn';
 export declare function detectPackageManager(cwd?: string): PackageManager;
+export interface ResolvedProjectRoot {
+    projectRoot: string;
+    resolvedFromParent: boolean;
+}
+/**
+ * Resolves the workspace root directory containing `tci.config.json` or `installer/`.
+ * If invoked from inside `./installer`, automatically walks up to the parent directory.
+ */
+export declare function resolveProjectRoot(cwd?: string): ResolvedProjectRoot;
+/**
+ * Ensures `.gitignore` in the project root excludes temporary installer staging files
+ * and private signing secrets (`certs/`, `*.key.pem`, `*.seed.hex`, `*.pfx`).
+ */
+export declare function ensureProjectGitignore(cwd: string): void;
+/**
+ * Merges `sign` configuration fields into `<projectRoot>/tci.config.json` when present.
+ * Returns true if `tci.config.json` existed and was updated.
+ */
+export declare function mergeTciConfigSign(projectRoot: string, signPatch: NonNullable<TciUserConfig['sign']>): boolean;
+/**
+ * Appends or updates a pinned certificate entry in `<projectRoot>/tci.config.json` `certificates[]`.
+ * Returns true if `tci.config.json` existed and was updated.
+ */
+export declare function upsertTciConfigCertificate(projectRoot: string, certEntry: TciCertificateConfig): boolean;
 export declare function detectAppConfig(cwd?: string): AppConfig;

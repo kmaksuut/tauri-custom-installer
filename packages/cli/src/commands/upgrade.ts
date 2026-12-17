@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import { detectAppConfig } from '../utils/config';
+import { detectAppConfig, resolveProjectRoot } from '../utils/config';
 import {
   AVAILABLE_TEMPLATES,
   copyDirSync,
@@ -42,7 +42,10 @@ function detectInstalledTemplate(targetDir: string, tciTemplate?: unknown): stri
 }
 
 export async function runUpgrade(options: UpgradeOptions = {}): Promise<void> {
-  const cwd = process.cwd();
+  const { projectRoot: cwd, resolvedFromParent } = resolveProjectRoot(process.cwd());
+  if (resolvedFromParent) {
+    console.log(pc.gray(`  ℹ Detected project root at parent directory: ${cwd}`));
+  }
   const targetDir = path.join(cwd, 'installer');
   const cliVersion = getCliPackageVersion();
 

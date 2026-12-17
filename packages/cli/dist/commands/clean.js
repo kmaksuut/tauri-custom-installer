@@ -7,6 +7,7 @@ exports.runClean = runClean;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
 const picocolors_1 = __importDefault(require("picocolors"));
+const config_1 = require("../utils/config");
 function getPathSizeBytes(target) {
     try {
         const stat = node_fs_1.default.lstatSync(target);
@@ -34,7 +35,7 @@ function formatBytes(bytes) {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 function runClean(options = {}) {
-    const cwd = process.cwd();
+    const { projectRoot: cwd } = (0, config_1.resolveProjectRoot)(process.cwd());
     const baseTargets = [
         node_path_1.default.join('installer', '.payload_staging'),
         node_path_1.default.join('installer', 'src-tauri', 'payload'),

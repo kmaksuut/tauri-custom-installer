@@ -6,6 +6,8 @@ export interface BuildOptions {
     arch?: string;
     sign?: boolean;
     dryRun?: boolean;
+    autoKeygen?: boolean;
+    hybrid?: boolean;
 }
 export interface ResolvedSigningKey {
     signingPrivateKeyPem?: string;

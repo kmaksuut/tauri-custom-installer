@@ -34,7 +34,10 @@ function detectInstalledTemplate(targetDir, tciTemplate) {
     return 'vanilla';
 }
 async function runUpgrade(options = {}) {
-    const cwd = process.cwd();
+    const { projectRoot: cwd, resolvedFromParent } = (0, config_1.resolveProjectRoot)(process.cwd());
+    if (resolvedFromParent) {
+        console.log(picocolors_1.default.gray(`  ℹ Detected project root at parent directory: ${cwd}`));
+    }
     const targetDir = node_path_1.default.join(cwd, 'installer');
     const cliVersion = (0, init_1.getCliPackageVersion)();
     console.log(picocolors_1.default.cyan(`\n🔄 Upgrading Tauri Custom Installer workspace to v${cliVersion}...\n`));

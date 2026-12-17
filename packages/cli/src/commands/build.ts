@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
 import { createPayloadArchiveDetailed, createZipArchive } from '../utils/archiver';
-import { type AppConfig, detectAppConfig, detectPackageManager } from '../utils/config';
+import {
+  type AppConfig,
+  detectAppConfig,
+  detectPackageManager,
+  resolveProjectRoot,
+} from '../utils/config';
 import { resolveTauriCliCommand, runProcess, splitCommandLine, tryExecOutput } from '../utils/exec';
 import { obfuscateUiBundleDirectory } from '../utils/obfuscator';
 import {
@@ -12,7 +17,7 @@ import {
   inspectRuntimePinnedPubkey,
   verifyRuntimeBinaryPin,
 } from '../utils/sfx';
-import { findSignToolExecutable, parseCertificateFile } from './cert';
+import { findSignToolExecutable, parseCertificateFile, provisionSigningKeys } from './cert';
 import { getCliRootDir } from './init';
 
 export interface BuildOptions {
@@ -22,6 +27,8 @@ export interface BuildOptions {
   arch?: string;
   sign?: boolean;
   dryRun?: boolean;
+  autoKeygen?: boolean;
+  hybrid?: boolean;
 }
 
 export interface ResolvedSigningKey {
@@ -432,8 +439,11 @@ export function syncAppIconsToInstaller(cwd: string, installerDir: string): bool
 
 export async function runBuild(options: BuildOptions): Promise<void> {
   const startTime = Date.now();
-  const cwd = process.cwd();
-  const appConfig = detectAppConfig(cwd);
+  const { projectRoot: cwd, resolvedFromParent } = resolveProjectRoot(process.cwd());
+  if (resolvedFromParent) {
+    console.log(pc.gray(`  ℹ Detected project root at parent directory: ${cwd}`));
+  }
+  let appConfig = detectAppConfig(cwd);
   const installerDir = path.resolve(cwd, appConfig.uiRoot || './installer');
 
   if (!fs.existsSync(installerDir)) {
@@ -454,6 +464,42 @@ export async function runBuild(options: BuildOptions): Promise<void> {
       ? 'x86'
       : 'x64';
   const pm = detectPackageManager(cwd);
+
+  const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
+  const pqSeedEnvName = appConfig.mlDsa65SeedEnv || 'TCI_SIGNING_MLDSA65_SEED';
+  const hasAnySigningConfig =
+    Boolean(process.env[envKeyName]?.trim()) ||
+    Boolean(appConfig.ed25519PrivateKeyPath) ||
+    Boolean(appConfig.ed25519PublicKeyHex) ||
+    Boolean(process.env[pqSeedEnvName]?.trim()) ||
+    Boolean(appConfig.mlDsa65SeedPath) ||
+    Boolean(appConfig.mlDsa65PublicKeySha256);
+
+  if (
+    isRelease &&
+    !options.dryRun &&
+    !hasAnySigningConfig &&
+    (options.autoKeygen || (!process.env.CI && process.env.TCI_NO_AUTO_KEYGEN !== '1'))
+  ) {
+    const useHybrid = options.hybrid !== false;
+    const keys = provisionSigningKeys({
+      projectRoot: cwd,
+      outDir: './certs',
+      hybrid: useHybrid,
+      writeConfig: true,
+      force: false,
+      reuseExisting: true,
+    });
+    const modeLabel = keys.mlDsa65PublicKeySha256Hex
+      ? 'Hybrid Ed25519 + ML-DSA-65 (SFX V4)'
+      : 'Ed25519 (SFX V3)';
+    console.log(
+      pc.yellow(
+        `\n🔐 No signing keys configured — provisioned ${modeLabel} keys in ./certs & updated tci.config.json ("sign")`
+      )
+    );
+    appConfig = detectAppConfig(cwd);
+  }
 
   const {
     signingPrivateKeyPem,

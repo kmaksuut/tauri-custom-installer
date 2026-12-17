@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
-import { detectAppConfig, detectPackageManager } from '../utils/config';
+import { detectAppConfig, detectPackageManager, resolveProjectRoot } from '../utils/config';
 import { resolveTauriCliCommand, runProcess } from '../utils/exec';
 
 export interface DevOptions {
@@ -10,7 +10,10 @@ export interface DevOptions {
 }
 
 export async function runDev(options: DevOptions = {}): Promise<void> {
-  const cwd = process.cwd();
+  const { projectRoot: cwd, resolvedFromParent } = resolveProjectRoot(process.cwd());
+  if (resolvedFromParent) {
+    console.log(pc.gray(`  ℹ Detected project root at parent directory: ${cwd}`));
+  }
   const appConfig = detectAppConfig(cwd);
   const installerDir = path.resolve(cwd, appConfig.uiRoot || './installer');
 

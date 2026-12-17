@@ -25,7 +25,7 @@ export const TitleBar: FC<TitleBarProps> = ({
   return (
     <div
       data-tauri-drag-region
-      className="relative z-20 h-10 w-full flex items-center justify-between px-4 border-b border-white/[0.08] bg-[#070b14]/65 backdrop-blur-xl select-none"
+      className="relative z-20 h-10 w-full flex items-center justify-between px-4 border-b border-white/[0.08] bg-[#070b14] select-none"
     >
       <div className="flex items-center gap-2.5 pointer-events-none">
         <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-cyan-500/20 to-violet-500/20 border border-cyan-400/30 flex items-center justify-center overflow-hidden">

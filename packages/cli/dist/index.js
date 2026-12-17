@@ -26,6 +26,9 @@ function createProgram() {
         .option('-m, --mode <scope>', 'Default install scope: perUser, perMachine, both')
         .option('-y, --yes', 'Skip interactive prompts and use recommended defaults')
         .option('-f, --force', 'Overwrite existing installer directory')
+        .option('--no-keygen', 'Skip automatic SFX signing keypair generation during init')
+        .option('--hybrid', 'Generate Hybrid SFX V4 (Ed25519 + ML-DSA-65) signing keys (default)')
+        .option('--no-hybrid', 'Generate Ed25519-only SFX V3 signing keys instead of Hybrid V4')
         .action(init_1.runInit);
     program
         .command('dev')
@@ -40,6 +43,9 @@ function createProgram() {
         .option('--skip-app-build', 'Skip building the main Tauri app before bundling')
         .option('--arch <architecture>', 'Target architecture: x64, arm64, x86', 'x64')
         .option('--sign', 'Sign generated installer using config certificate/command')
+        .option('--auto-keygen', 'Automatically generate and configure SFX signing keys if missing (including in CI)')
+        .option('--hybrid', 'Use Hybrid V4 (Ed25519 + ML-DSA-65) when auto-generating signing keys (default)')
+        .option('--no-hybrid', 'Use Ed25519-only SFX V3 when auto-generating signing keys')
         .option('--dry-run', 'Show build steps without creating output artifacts')
         .action(build_1.runBuild);
     program
@@ -77,6 +83,9 @@ function createProgram() {
         .option('--store <store>', 'Target Windows certificate store snippet (Root | TrustedPublisher | CA | My)', 'TrustedPublisher')
         .option('--scope <scope>', 'Certificate store scope snippet (currentUser | localMachine)', 'currentUser')
         .option('--hybrid', 'Generate post-quantum hybrid Ed25519 + FIPS 204 ML-DSA-65 (32-byte seed) SFX V4 keypair')
+        .option('--write-config', 'Write generated signing keys or certificates into tci.config.json (default on for keygen)')
+        .option('--no-write-config', 'Skip updating tci.config.json during keygen')
+        .option('-f, --force', 'Overwrite existing signing keys on disk')
         .action(cert_1.runCert);
     return program;
 }

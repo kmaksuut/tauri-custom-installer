@@ -20,7 +20,7 @@ bunx tci dev --tauri
 ## Included UI Primitives (`src/components/ui/`)
 
 - `ElectricBorder.tsx`: 60fps HTML5 Canvas animated electric arc border tracing the window perimeter, shifting color & surge intensity dynamically by installer state (`cyan/emerald` ready, high-speed surge while installing, `emerald` completed, `amber` running-app warning, `rose` error/uninstall). Respects `prefers-reduced-motion`.
-- `SpotlightCard.tsx`: Cursor-tracking radial spotlight glass surface.
+- `SpotlightCard.tsx`: Cursor-tracking radial spotlight card surface (`#0d1424`, crisp opaque dark UI without desktop glass bleed-through).
 - `AuroraBackground.tsx`: Drifting soft atmospheric aurora glow & micro-dot matrix.
 - `ShinyText.tsx`: Specular shimmer highlight across titles.
 - `ClickSpark.tsx`: Subtle radial electric micro-sparks on pointer clicks.

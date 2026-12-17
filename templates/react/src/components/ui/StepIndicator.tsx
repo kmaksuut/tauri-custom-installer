@@ -37,7 +37,7 @@ export const StepIndicator: FC<StepIndicatorProps> = ({
   const isError = step === 'error' || step === 'cancelled';
 
   return (
-    <aside className="w-[186px] h-full shrink-0 border-r border-white/[0.08] bg-slate-950/65 backdrop-blur-xl flex flex-col justify-between p-4 select-none">
+    <aside className="w-[186px] h-full shrink-0 border-r border-white/[0.08] bg-[#070c17] flex flex-col justify-between p-4 select-none">
       {/* Brand Header */}
       <div>
         <div

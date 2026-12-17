@@ -335,8 +335,11 @@ function syncAppIconsToInstaller(cwd, installerDir) {
 }
 async function runBuild(options) {
     const startTime = Date.now();
-    const cwd = process.cwd();
-    const appConfig = (0, config_1.detectAppConfig)(cwd);
+    const { projectRoot: cwd, resolvedFromParent } = (0, config_1.resolveProjectRoot)(process.cwd());
+    if (resolvedFromParent) {
+        console.log(picocolors_1.default.gray(`  ℹ Detected project root at parent directory: ${cwd}`));
+    }
+    let appConfig = (0, config_1.detectAppConfig)(cwd);
     const installerDir = node_path_1.default.resolve(cwd, appConfig.uiRoot || './installer');
     if (!node_fs_1.default.existsSync(installerDir)) {
         console.error(picocolors_1.default.red(`❌ No '${appConfig.uiRoot}' directory found in ${cwd}`));
@@ -354,6 +357,33 @@ async function runBuild(options) {
             ? 'x86'
             : 'x64';
     const pm = (0, config_1.detectPackageManager)(cwd);
+    const envKeyName = appConfig.ed25519PrivateKeyEnv || 'TCI_SIGNING_PRIVATE_KEY';
+    const pqSeedEnvName = appConfig.mlDsa65SeedEnv || 'TCI_SIGNING_MLDSA65_SEED';
+    const hasAnySigningConfig = Boolean(process.env[envKeyName]?.trim()) ||
+        Boolean(appConfig.ed25519PrivateKeyPath) ||
+        Boolean(appConfig.ed25519PublicKeyHex) ||
+        Boolean(process.env[pqSeedEnvName]?.trim()) ||
+        Boolean(appConfig.mlDsa65SeedPath) ||
+        Boolean(appConfig.mlDsa65PublicKeySha256);
+    if (isRelease &&
+        !options.dryRun &&
+        !hasAnySigningConfig &&
+        (options.autoKeygen || (!process.env.CI && process.env.TCI_NO_AUTO_KEYGEN !== '1'))) {
+        const useHybrid = options.hybrid !== false;
+        const keys = (0, cert_1.provisionSigningKeys)({
+            projectRoot: cwd,
+            outDir: './certs',
+            hybrid: useHybrid,
+            writeConfig: true,
+            force: false,
+            reuseExisting: true,
+        });
+        const modeLabel = keys.mlDsa65PublicKeySha256Hex
+            ? 'Hybrid Ed25519 + ML-DSA-65 (SFX V4)'
+            : 'Ed25519 (SFX V3)';
+        console.log(picocolors_1.default.yellow(`\n🔐 No signing keys configured — provisioned ${modeLabel} keys in ./certs & updated tci.config.json ("sign")`));
+        appConfig = (0, config_1.detectAppConfig)(cwd);
+    }
     const { signingPrivateKeyPem, derivedPubkeyHex, mlDsa65SeedHex, derivedPqPubkeySha256Hex, } = options.dryRun
         ? resolveAndValidateSigningKey(cwd, appConfig, { requireKey: false })
         : resolveAndValidateSigningKey(cwd, appConfig, { requireKey: isRelease });

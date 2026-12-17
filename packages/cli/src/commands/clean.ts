@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
+import { resolveProjectRoot } from '../utils/config';
 
 export interface CleanOptions {
   all?: boolean;
@@ -30,7 +31,7 @@ function formatBytes(bytes: number): string {
 }
 
 export function runClean(options: CleanOptions = {}): void {
-  const cwd = process.cwd();
+  const { projectRoot: cwd } = resolveProjectRoot(process.cwd());
   const baseTargets = [
     path.join('installer', '.payload_staging'),
     path.join('installer', 'src-tauri', 'payload'),

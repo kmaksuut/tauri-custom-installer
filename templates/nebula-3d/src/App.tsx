@@ -113,8 +113,8 @@ export function App() {
 
       {/* Asymmetric Spatial Split Layout: Frosted Glass Console (Left) + Open 3D Stage (Right) */}
       <div className="relative z-10 flex-1 flex overflow-hidden">
-        {/* Left Spatial Glass Console */}
-        <div className="w-[408px] h-full flex flex-col bg-[#070b14]/78 backdrop-blur-2xl border-r border-white/[0.08]">
+        {/* Left Spatial Console (solid opaque surface — no glass bleed-through) */}
+        <div className="w-[408px] h-full flex flex-col bg-[#070b14] border-r border-white/[0.08]">
           {!isUninstallMode && <StepRail step={step} />}
 
           <div className="flex-1 overflow-hidden">
@@ -254,7 +254,7 @@ export function App() {
                 sound.pulse();
                 setPulseCount((c) => c + 1);
               }}
-              className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.05] hover:bg-cyan-500/15 border border-white/10 hover:border-cyan-400/35 text-[10px] font-mono text-slate-300 hover:text-cyan-200 transition-all backdrop-blur-md"
+              className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0a1220] hover:bg-cyan-500/15 border border-white/10 hover:border-cyan-400/35 text-[10px] font-mono text-slate-300 hover:text-cyan-200 transition-all"
             >
               <Sparkles size={10} className="text-cyan-300" />
               <span>PULSE CORE</span>

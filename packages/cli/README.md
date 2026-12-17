@@ -24,7 +24,7 @@ Both `tci` and `tauri-custom-installer` bin aliases are exposed (`bin/tci.js`).
 
 ### `tci init`
 
-Scaffolds an installer UI directory (`./installer` by default), writes `tci.config.json`, adapts `installer/src-tauri/tauri.conf.json` commands (`beforeDevCommand` / `beforeBuildCommand`) to your package manager (`bun`, `npm`, `pnpm`, or `yarn`), adds helper scripts to `package.json`, and updates `.gitignore`.
+Scaffolds an installer UI directory (`./installer` by default), writes `tci.config.json`, adapts `installer/src-tauri/tauri.conf.json` commands (`beforeDevCommand` / `beforeBuildCommand`) to your package manager (`bun`, `npm`, `pnpm`, or `yarn`), generates Hybrid V4 signing keys into `./certs/` (wired into `tci.config.json`), adds helper scripts to `package.json`, and updates `.gitignore`.
 
 ```bash
 bunx tci init --template react
@@ -41,6 +41,8 @@ bunx tci init --template vanilla
   - `-m, --mode <scope>` — Default install scope: `perUser` (default), `perMachine`, or `both`
   - `-y, --yes` — Skip interactive prompts
   - `-f, --force` — Overwrite existing `./installer` directory
+  - `--no-keygen` — Skip automatic SFX signing key generation
+  - `--no-hybrid` — Generate Ed25519-only SFX V3 keys instead of Hybrid V4 (`--hybrid` default)
 
 After `init`, install the installer UI dependencies:
 
@@ -60,16 +62,16 @@ Compiles your Tauri application and installer frontend, stages certificates & pa
 1. **Tauri & UI Build**: Compiles your main Tauri binary (`--skip-app-build` skips this step), streams payload files into `.tar.zst` or `.zip` in O(1) memory (`utils/archiver.ts`), and builds `./installer/dist`.
 2. **Release UI Obfuscation**: When `obfuscate !== false` on release builds, removes `.map` sourcemaps, strips comments, externalizes the strict-CSP runtime guard (`tci-guard.js`), and encodes JS string literals (`utils/obfuscator.ts`).
 3. **Certificate Staging & Mandatory Pinning**: Validates configured `.cer`/`.crt` certificates (`certificates[]` in `tci.config.json`), requires a matching 64-character `sha256Thumbprint` pin on release builds, and stages them under `.tci/certs/`.
-4. **SFX V3 Ed25519 & V4 Hybrid (Ed25519 + FIPS 204 ML-DSA-65) Signing**: Release builds require an Ed25519 signing key (`sign.ed25519PrivateKeyPath` or `TCI_SIGNING_PRIVATE_KEY`; run `tci cert keygen`). When an optional 32-byte ML-DSA-65 private seed (`sign.mlDsa65SeedPath` or `TCI_SIGNING_MLDSA65_SEED`; run `tci cert keygen --hybrid`) is also configured, `tci build` automatically upgrades to **SFX V4 Hybrid** (`TCI_SFX_V4` + bounded `TCI_SIG4` TLV signature block), compiles or verifies the runtime with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` (rejecting V1/V2/V3 downgrades and requiring **both** Ed25519 and ML-DSA-65 signatures to verify), signs both `*_SETUP` and `*_UNINST` transcripts, and applies SHA-256 CTR armoring (obfuscation, not confidentiality encryption).
+4. **SFX V3 Ed25519 & V4 Hybrid (Ed25519 + FIPS 204 ML-DSA-65) Signing**: `tci init` auto-generates Hybrid V4 keys into `./certs/` and wires `tci.config.json` `sign`; local `tci build` also auto-provisions missing keys (while CI stays fail-closed unless `--auto-keygen` is passed). When an optional 32-byte ML-DSA-65 private seed (`sign.mlDsa65SeedPath` or `TCI_SIGNING_MLDSA65_SEED`; run `tci cert keygen --hybrid`) is configured, `tci build` uses **SFX V4 Hybrid** (`TCI_SFX_V4` + bounded `TCI_SIG4` TLV signature block), compiles or verifies the runtime with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` (rejecting V1/V2/V3 downgrades and requiring **both** Ed25519 and ML-DSA-65 signatures to verify), signs both `*_SETUP` and `*_UNINST` transcripts, and applies SHA-256 CTR armoring (obfuscation, not confidentiality encryption). All workspace commands also auto-detect the parent project root if invoked from inside `./installer/`.
 5. **Authenticode Code Signing & Updater `.sig`**: Signs the executable via `sign.command`, store thumbprint (`sign.certificateThumbprint`, recommended so no password traverses process `argv`), or PFX (`sign.pfxPath` + `sign.passwordEnv`) + RFC 3161 timestamping (`timestampUrl`) while redacting `/p <secret>` on error. When `createUpdaterArtifacts` is enabled, resolves real Tauri minisign `.sig` signatures (`TAURI_SIGNING_PRIVATE_KEY`) for `dist/latest.json`.
 
-Flags: `-r, --release` (default), `-d, --debug`, `--skip-app-build`, `--arch <x64|arm64|x86>`, `--sign` / `--no-sign`, `--dry-run`.
+Flags: `-r, --release` (default), `-d, --debug`, `--skip-app-build`, `--arch <x64|arm64|x86>`, `--auto-keygen`, `--hybrid` / `--no-hybrid`, `--sign` / `--no-sign`, `--dry-run`.
 
 ### `tci cert [action] [target]`
 
 - `tci cert check [cert.cer]` — Locates `signtool.exe` in PATH or Windows Kits 10/11 and optionally inspects an X.509 `.cer`/`.crt`/`.pem` file.
-- `tci cert generate [--out-dir ./certs] [--subject "..."]` — Generates a pure-Node self-signed DER `.cer` + PKCS#8 `.key.pem` test certificate and prints a ready-to-paste `tci.config.json` `certificates[]` snippet.
-- `tci cert keygen [--hybrid] [--out-dir ./certs]` — Generates an Ed25519 SFX V3 publisher signing keypair (`tci-signing.key.pem` + `tci-signing.pub.hex`), or with `--hybrid`, also generates a 32-byte FIPS 204 ML-DSA-65 seed (`tci-signing-mldsa65.seed.hex` + `tci-signing-mldsa65.pub.sha256`) for SFX V4 Hybrid post-quantum signing.
+- `tci cert generate [--out-dir ./certs] [--subject "..."] [--write-config]` — Generates a pure-Node self-signed DER `.cer` + PKCS#8 `.key.pem` test certificate and (with `--write-config`) appends the SHA-256 thumbprint entry straight into `tci.config.json` `certificates[]`.
+- `tci cert keygen [--hybrid] [--no-write-config] [--force] [--out-dir ./certs]` — Generates an Ed25519 SFX V3 publisher signing keypair (or with `--hybrid`, Hybrid V4 Ed25519 + 32-byte ML-DSA-65 seed) and automatically updates `tci.config.json` `sign` + `.gitignore` (unless `--no-write-config`; pass `--force` to overwrite existing keys).
 - `tci cert verify <setup.exe | cert.cer>` — Inspects SFX V1/V2/V3/V4 footers, Ed25519 + ML-DSA-65 hybrid signatures, runtime pin records, runtime SHA-256, and Authenticode trailers on `.exe` files, **or** parses and prints SHA-256 thumbprints for `.cer`/`.crt`/`.pem` certificates.
 
 ### `tci upgrade` (alias: `update`)

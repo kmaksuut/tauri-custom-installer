@@ -157,6 +157,115 @@ export function detectPackageManager(cwd: string = process.cwd()): PackageManage
   return 'npm';
 }
 
+export interface ResolvedProjectRoot {
+  projectRoot: string;
+  resolvedFromParent: boolean;
+}
+
+/**
+ * Resolves the workspace root directory containing `tci.config.json` or `installer/`.
+ * If invoked from inside `./installer`, automatically walks up to the parent directory.
+ */
+export function resolveProjectRoot(cwd: string = process.cwd()): ResolvedProjectRoot {
+  const resolved = path.resolve(cwd);
+  if (
+    fs.existsSync(path.join(resolved, 'tci.config.json')) ||
+    fs.existsSync(path.join(resolved, 'installer'))
+  ) {
+    return { projectRoot: resolved, resolvedFromParent: false };
+  }
+
+  const parent = path.dirname(resolved);
+  if (
+    parent !== resolved &&
+    (fs.existsSync(path.join(parent, 'tci.config.json')) ||
+      (path.basename(resolved).toLowerCase() === 'installer' &&
+        fs.existsSync(path.join(parent, 'installer'))))
+  ) {
+    return { projectRoot: parent, resolvedFromParent: true };
+  }
+
+  return { projectRoot: resolved, resolvedFromParent: false };
+}
+
+/**
+ * Ensures `.gitignore` in the project root excludes temporary installer staging files
+ * and private signing secrets (`certs/`, `*.key.pem`, `*.seed.hex`, `*.pfx`).
+ */
+export function ensureProjectGitignore(cwd: string): void {
+  const gitignorePath = path.join(cwd, '.gitignore');
+  const existing = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : '';
+  const additions: string[] = [];
+  for (const entry of [
+    '.tci/',
+    'installer/.payload_staging/',
+    'installer/src-tauri/payload/',
+    'certs/',
+    '*.pfx',
+    '*.p12',
+    '*.key',
+    '*.key.pem',
+    '*.seed.hex',
+  ]) {
+    if (!existing.includes(entry)) {
+      additions.push(entry);
+    }
+  }
+  if (additions.length > 0) {
+    const prefix = existing.trimEnd();
+    const content = prefix.length > 0 ? `${prefix}\n${additions.join('\n')}\n` : `${additions.join('\n')}\n`;
+    fs.writeFileSync(gitignorePath, content, 'utf8');
+  }
+}
+
+/**
+ * Merges `sign` configuration fields into `<projectRoot>/tci.config.json` when present.
+ * Returns true if `tci.config.json` existed and was updated.
+ */
+export function mergeTciConfigSign(
+  projectRoot: string,
+  signPatch: NonNullable<TciUserConfig['sign']>
+): boolean {
+  const tciConfigPath = path.join(projectRoot, 'tci.config.json');
+  if (!fs.existsSync(tciConfigPath)) {
+    return false;
+  }
+  const raw = JSON.parse(fs.readFileSync(tciConfigPath, 'utf8')) as TciUserConfig;
+  raw.sign = {
+    ...(raw.sign || {}),
+    ...signPatch,
+  };
+  fs.writeFileSync(tciConfigPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+  return true;
+}
+
+/**
+ * Appends or updates a pinned certificate entry in `<projectRoot>/tci.config.json` `certificates[]`.
+ * Returns true if `tci.config.json` existed and was updated.
+ */
+export function upsertTciConfigCertificate(
+  projectRoot: string,
+  certEntry: TciCertificateConfig
+): boolean {
+  const tciConfigPath = path.join(projectRoot, 'tci.config.json');
+  if (!fs.existsSync(tciConfigPath)) {
+    return false;
+  }
+  const raw = JSON.parse(fs.readFileSync(tciConfigPath, 'utf8')) as TciUserConfig;
+  const list = Array.isArray(raw.certificates) ? [...raw.certificates] : [];
+  const normalizedPath = certEntry.path.replace(/\\/g, '/');
+  const idx = list.findIndex((c) => c.path.replace(/\\/g, '/') === normalizedPath);
+  const nextEntry = { ...certEntry, path: normalizedPath };
+  if (idx >= 0) {
+    list[idx] = nextEntry;
+  } else {
+    list.push(nextEntry);
+  }
+  raw.certificates = list;
+  fs.writeFileSync(tciConfigPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+  return true;
+}
+
 export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   let appName = 'MyTauriApp';
   let version = '1.0.0';

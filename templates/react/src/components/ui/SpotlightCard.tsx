@@ -9,7 +9,7 @@ interface SpotlightCardProps {
 
 /**
  * ReactBits-inspired SpotlightCard tracking pointer coordinates with CSS variables
- * to illuminate a soft radial highlight across interactive glass surfaces.
+ * to illuminate a soft radial highlight across interactive dark surfaces.
  */
 export const SpotlightCard: FC<SpotlightCardProps> = ({
   children,
@@ -30,7 +30,7 @@ export const SpotlightCard: FC<SpotlightCardProps> = ({
     <div
       ref={cardRef}
       onMouseMove={handleMouseMove}
-      className={`group relative overflow-hidden rounded-xl border border-white/[0.08] bg-slate-900/60 backdrop-blur-md transition-colors hover:border-white/[0.16] ${className}`}
+      className={`group relative overflow-hidden rounded-xl border border-white/[0.08] bg-[#0d1424] transition-colors hover:border-white/[0.16] ${className}`}
     >
       <div
         className="pointer-events-none absolute -inset-px opacity-0 group-hover:opacity-100 transition-opacity duration-300"

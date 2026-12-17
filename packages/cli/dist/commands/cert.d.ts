@@ -1,9 +1,31 @@
+import { type TciUserConfig } from '../utils/config';
 export interface CertCommandOptions {
     outDir?: string;
     subject?: string;
     store?: string;
     scope?: string;
     hybrid?: boolean;
+    writeConfig?: boolean;
+    force?: boolean;
+}
+export interface ProvisionSigningKeysOptions {
+    projectRoot: string;
+    outDir?: string;
+    hybrid?: boolean;
+    writeConfig?: boolean;
+    force?: boolean;
+    reuseExisting?: boolean;
+}
+export interface ProvisionSigningKeysResult {
+    keyPath: string;
+    pubPath: string;
+    publicKeyHex: string;
+    pqSeedPath?: string;
+    pqPubShaPath?: string;
+    mlDsa65PublicKeySha256Hex?: string;
+    signConfig: NonNullable<TciUserConfig['sign']>;
+    created: boolean;
+    configUpdated: boolean;
 }
 export interface ParsedCertInfo {
     format: 'PEM' | 'DER';
@@ -30,4 +52,5 @@ export declare function generateDevCertificate(outDir: string, subjectCn?: strin
     keyPath: string;
     sha256Thumbprint: string;
 };
+export declare function provisionSigningKeys(options: ProvisionSigningKeysOptions): ProvisionSigningKeysResult;
 export declare function runCert(action?: string, target?: string, options?: CertCommandOptions): Promise<void>;

@@ -146,26 +146,34 @@ What `tci dev --tauri` does automatically:
    - All Windows Registry writes are redirected to `HKCU\Software\tci-sandbox\...` instead of touching real Add/Remove Programs or `Run` keys.
    - Bundled CryptoAPI certificate enrollment runs format/thumbprint verification as a safe no-op without modifying Windows certificate stores.
 
-### Step 4: Generate Publisher Keys (SFX V3 Ed25519 or V4 Hybrid PQ) & Build (`-Setup.exe`)
+### Step 4: Signing Keys (Automatic!) & Build (`-Setup.exe`)
 
-Release builds **require** a publisher signing keypair so `tci-runtime` cryptographically verifies your manifest, UI, and payload sections before opening the window. You can generate either classical **SFX V3 (Ed25519)** keys or **SFX V4 Hybrid Post-Quantum (Ed25519 + FIPS 204 ML-DSA-65)** keys:
+Release builds **require** a publisher signing keypair so `tci-runtime` cryptographically verifies your manifest, UI, and payload sections before opening the window.
+
+`tci init` already generates a **Hybrid Post-Quantum SFX V4 (Ed25519 + FIPS 204 ML-DSA-65)** keypair in `./certs/`, adds secrets to `.gitignore`, and writes the `"sign"` block into `tci.config.json` automatically! *(If keys are ever missing during a local `tci build`, `tci build` auto-provisions them into `./certs/` too — pass `--auto-keygen` in automated pipelines or set env vars in CI.)*
+
+To generate, rotate, or customize signing keys manually:
 
 ```bash
-# Option A (Classical SFX V3): Generates ./certs/tci-signing.key.pem + ./certs/tci-signing.pub.hex
-bunx tci cert keygen
+# Generate Hybrid V4 (Ed25519 + 32-byte ML-DSA-65 seed) and auto-update tci.config.json `sign`:
+bunx tci cert keygen --hybrid --force
 
-# Option B (Post-Quantum SFX V4 Hybrid): Also generates 32-byte ./certs/tci-signing-mldsa65.seed.hex
-# and ./certs/tci-signing-mldsa65.pub.sha256
-bunx tci cert keygen --hybrid
+# Or generate Classical V3 (Ed25519 only) and auto-update tci.config.json `sign`:
+bunx tci cert keygen --force
 
-# Point tci build to your private key(s) (or configure paths in tci.config.json `sign`)
+# Skip touching tci.config.json when printing env secrets for CI:
+bunx tci cert keygen --hybrid --no-write-config
+```
+
+In CI/CD, keep private keys out of git and supply them via environment variables:
+
+```powershell
 # PowerShell:
 $env:TCI_SIGNING_PRIVATE_KEY = Get-Content -Raw ./certs/tci-signing.key.pem
-# For V4 Hybrid (optional):
 $env:TCI_SIGNING_MLDSA65_SEED = (Get-Content -Raw ./certs/tci-signing-mldsa65.seed.hex).Trim()
 ```
 
-Now build the standalone Windows installer:
+Now build the standalone Windows installer (works from either the project root or inside `./installer`):
 
 ```bash
 # Using Bun:
@@ -178,7 +186,7 @@ npx tci build             # or: npm run installer:build
 bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 ```
 
-`tci build` derives your public key(s) and automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (and `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` when using `--hybrid`, also verifying any `TCI_RUNTIME_PATH` binary). Unpinned release runtimes and unsigned V1/V2 packages are prohibited. Output artifacts are written to `dist/<AppName>-Setup-<version>-<arch>.exe`.
+`tci build` derives your public key(s) and automatically compiles `installer/src-tauri` with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_REQUIRE_PINNED_V3=1` (and `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` when using hybrid keys, also verifying any `TCI_RUNTIME_PATH` binary). Unpinned release runtimes and unsigned V1/V2 packages are prohibited. Output artifacts are written to `dist/<AppName>-Setup-<version>-<arch>.exe`.
 
 ---
 
@@ -341,12 +349,12 @@ If your application requires target Windows machines to trust an internal CA, lo
 
 | Command | Alias | What It Does |
 | --- | --- | --- |
-| `tci init [-t template] [-m mode] [-y] [-f]` | — | Scaffold installer UI template, `tci.config.json`, scripts, and `.gitignore` rules |
+| `tci init [-t template] [-m mode] [--no-keygen] [--no-hybrid] [-y] [-f]` | — | Scaffold installer UI, `tci.config.json`, auto-provision Hybrid V4 keys, scripts, and `.gitignore` |
 | `tci dev [--tauri]` | — | Launch browser HMR simulator or native sandboxed Tauri window (`--tauri`, `TCI_DRY_RUN=1`) |
-| `tci build [--release\|--debug] [--arch] [--skip-app-build] [--no-sign] [--dry-run]` | — | Package single-file SFX V3 (Ed25519) or V4 Hybrid (Ed25519 + ML-DSA-65) Windows `-Setup.exe` |
+| `tci build [--release\|--debug] [--arch] [--skip-app-build] [--auto-keygen] [--no-hybrid] [--no-sign] [--dry-run]` | — | Package single-file SFX V3 (Ed25519) or V4 Hybrid (Ed25519 + ML-DSA-65) Windows `-Setup.exe` |
 | `tci cert check [cert.cer]` | — | Locate Windows SDK `signtool.exe` and optionally inspect certificate thumbprint |
-| `tci cert generate [--out-dir] [--subject]` | — | Create self-signed `.cer` + `.key.pem` dev certificate via Node `crypto` |
-| `tci cert keygen [--hybrid] [--out-dir]` | — | Generate Ed25519 keypair (and optional 32-byte ML-DSA-65 seed with `--hybrid`) |
+| `tci cert generate [--out-dir] [--subject] [--write-config]` | — | Create self-signed `.cer` + `.key.pem` dev cert (and optionally add pin to `tci.config.json`) |
+| `tci cert keygen [--hybrid] [--no-write-config] [--force] [--out-dir]` | — | Generate Ed25519 / Hybrid ML-DSA-65 keys & auto-wire `tci.config.json` `sign` |
 | `tci cert verify <setup.exe \| cert.cer>` | — | Inspect SFX V3/V4 footer, hybrid signatures & runtime pin, or verify X.509 thumbprint |
 | `tci winget [-o ./winget] [--url <url>]` | — | Generate WinGet submission YAML manifest (`winget-pkgs`) |
 | `tci upgrade [--reset-ui] [--dry-run]` | `update` | Synchronize client SDK, core crate, and installer metadata to latest version |
@@ -370,7 +378,7 @@ If your application requires target Windows machines to trust an internal CA, lo
     "root": "./installer",
     "outDir": "./installer/dist",
     "window": {
-      "frame": false // Set true to re-enable the 1px Windows 11 DWM border
+      "frame": false // Clean borderless UI: disables native shadow, 1px DWM white top border, and Windows glass backdrop
     }
   },
   "install": {

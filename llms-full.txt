@@ -62,7 +62,7 @@ Layout inside `<AppName>-Setup-<Version>-<Arch>.exe`:
     "root": "./installer",
     "outDir": "./installer/dist",
     "window": {
-      "frame": false // Set true to show Windows 11 1px native border
+      "frame": false // Clean borderless UI: disables shadow, 1px white top border, and DWM backdrop
     }
   },
   "install": {
@@ -114,17 +114,17 @@ Recommended project setup (Bun or npm):
 3. `cd installer && bun install && cd ..`
 4. `bunx tci check`
 5. `bunx tci dev` (browser HMR simulator: `react`/`nebula-3d` `:1421`, `vanilla` `:1422`, `svelte` `:1423`, `vue` `:1424`) **or** `bunx tci dev --tauri` (native Tauri window with `TCI_DRY_RUN=1` registry sandbox)
-6. `bunx tci cert keygen` (or `bunx tci cert keygen --hybrid` for SFX V4 Hybrid PQ)
-7. `bunx tci build` & `bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe`
+6. `bunx tci cert keygen [--hybrid] [--force]` (auto-provisioned during `tci init` and local `tci build`; writes `sign` into `tci.config.json`)
+7. `bunx tci build [--auto-keygen]` & `bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe`
 
 | Command | Description |
 | --- | --- |
-| `tci init [-t template] [-n name] [-m mode] [-y] [-f]` | Scaffold `./installer`, `tci.config.json`, PM-matched `tauri.conf.json`, `.gitignore`, and scripts |
+| `tci init [-t template] [-n name] [-m mode] [--no-keygen] [--no-hybrid] [-y] [-f]` | Scaffold `./installer`, `tci.config.json`, auto-provision Hybrid V4 keys, `.gitignore`, and scripts |
 | `tci dev [--tauri]` | Launch Vite HMR simulator (`?scenario=...`) or native sandboxed Tauri window (`TCI_DRY_RUN=1`) |
-| `tci build [--release\|--debug] [--arch x64\|arm64\|x86] [--skip-app-build] [--no-sign] [--dry-run]` | Compile app, stream `.tar.zst`/`.zip` payload, obfuscate UI, compile pinned SFX V3/V4 Hybrid runtime, emit `-Setup.exe` & optional updater `latest.json` |
+| `tci build [--release\|--debug] [--arch x64\|arm64\|x86] [--skip-app-build] [--auto-keygen] [--no-hybrid] [--no-sign] [--dry-run]` | Compile app, stream `.tar.zst`/`.zip` payload, obfuscate UI, compile pinned SFX V3/V4 Hybrid runtime, emit `-Setup.exe` & optional updater `latest.json` |
 | `tci cert check [cert.cer]` | Locate `signtool.exe` and optionally inspect certificate SHA-256 thumbprint |
-| `tci cert generate [--out-dir ./certs] [--subject "..."]` | Generate pure-Node self-signed DER `.cer` + PKCS#8 `.key.pem` |
-| `tci cert keygen [--hybrid] [--out-dir ./certs]` | Generate Ed25519 keypair (and 32B FIPS 204 ML-DSA-65 seed + pubkey SHA-256 with `--hybrid`) |
+| `tci cert generate [--out-dir ./certs] [--subject "..."] [--write-config]` | Generate pure-Node self-signed DER `.cer` + PKCS#8 `.key.pem` (optionally pin into `tci.config.json`) |
+| `tci cert keygen [--hybrid] [--no-write-config] [--force] [--out-dir ./certs]` | Generate Ed25519 / Hybrid ML-DSA-65 keys and auto-update `tci.config.json` `sign` + `.gitignore` |
 | `tci cert verify <setup.exe \| cert.cer>` | Inspect SFX V3/V4 footer, hybrid signatures, runtime pin, bounds & Authenticode trailer, or X.509 thumbprint |
 | `tci winget [-o ./winget] [--out <file>] [--url <url>]` | Generate `winget-pkgs` singleton manifest YAML |
 | `tci upgrade [-t template] [--reset-ui] [--dry-run] [-y]` | Sync client SDK, core crate, and template glue |

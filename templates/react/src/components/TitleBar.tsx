@@ -12,7 +12,7 @@ export const TitleBar: FC<TitleBarProps> = ({ title, subtitle, onClose, onMinimi
   return (
     <div
       data-tauri-drag-region
-      className="h-10 w-full flex items-center justify-between px-5 border-b border-white/[0.06] bg-slate-950/35 backdrop-blur-md select-none"
+      className="h-10 w-full flex items-center justify-between px-5 border-b border-white/[0.06] bg-[#080d1a] select-none"
     >
       <div className="flex items-center gap-2 text-xs text-slate-300 pointer-events-none">
         <span className="font-medium text-slate-100">{title}</span>

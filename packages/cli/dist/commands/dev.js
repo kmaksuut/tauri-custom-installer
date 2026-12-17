@@ -10,7 +10,10 @@ const picocolors_1 = __importDefault(require("picocolors"));
 const config_1 = require("../utils/config");
 const exec_1 = require("../utils/exec");
 async function runDev(options = {}) {
-    const cwd = process.cwd();
+    const { projectRoot: cwd, resolvedFromParent } = (0, config_1.resolveProjectRoot)(process.cwd());
+    if (resolvedFromParent) {
+        console.log(picocolors_1.default.gray(`  ℹ Detected project root at parent directory: ${cwd}`));
+    }
     const appConfig = (0, config_1.detectAppConfig)(cwd);
     const installerDir = node_path_1.default.resolve(cwd, appConfig.uiRoot || './installer');
     if (!node_fs_1.default.existsSync(installerDir)) {

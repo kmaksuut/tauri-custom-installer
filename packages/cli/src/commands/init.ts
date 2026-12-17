@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import pc from 'picocolors';
-import { type AppConfig, detectAppConfig, detectPackageManager } from '../utils/config';
+import {
+  type AppConfig,
+  detectAppConfig,
+  detectPackageManager,
+  ensureProjectGitignore,
+} from '../utils/config';
+import { provisionSigningKeys } from './cert';
+
+export { ensureProjectGitignore };
 
 export const AVAILABLE_TEMPLATES = [
   'react',
@@ -18,6 +26,8 @@ export interface InitOptions {
   mode?: 'perUser' | 'perMachine' | 'both';
   yes?: boolean;
   force?: boolean;
+  keygen?: boolean;
+  hybrid?: boolean;
 }
 
 const IGNORED_COPY_ENTRIES = new Set([
@@ -137,32 +147,7 @@ export function resolveTemplateDir(cwd: string, template: string): string | null
   );
 }
 
-export function ensureProjectGitignore(cwd: string): void {
-  const gitignorePath = path.join(cwd, '.gitignore');
-  if (!fs.existsSync(gitignorePath)) {
-    return;
-  }
-  const gi = fs.readFileSync(gitignorePath, 'utf8');
-  const additions: string[] = [];
-  for (const entry of [
-    '.tci/',
-    'installer/.payload_staging/',
-    'installer/src-tauri/payload/',
-    'certs/',
-    '*.pfx',
-    '*.p12',
-    '*.key',
-    '*.key.pem',
-    '*.seed.hex',
-  ]) {
-    if (!gi.includes(entry)) {
-      additions.push(entry);
-    }
-  }
-  if (additions.length > 0) {
-    fs.writeFileSync(gitignorePath, `${gi.trimEnd()}\n${additions.join('\n')}\n`);
-  }
-}
+// (ensureProjectGitignore re-exported from ../utils/config above)
 
 export function ensureRootPackageScripts(cwd: string): boolean {
   const rootPkgPath = path.join(cwd, 'package.json');
@@ -493,6 +478,29 @@ export async function runInit(options: InitOptions): Promise<void> {
   }
 
   ensureProjectGitignore(cwd);
+
+  let provisionedHybrid = false;
+  if (options.keygen !== false) {
+    const useHybrid = options.hybrid !== false;
+    provisionedHybrid = useHybrid;
+    const keys = provisionSigningKeys({
+      projectRoot: cwd,
+      outDir: './certs',
+      hybrid: useHybrid,
+      writeConfig: true,
+      force: Boolean(options.force),
+      reuseExisting: true,
+    });
+    const modeLabel = keys.mlDsa65PublicKeySha256Hex
+      ? 'Hybrid Ed25519 + ML-DSA-65 (SFX V4)'
+      : 'Ed25519 (SFX V3)';
+    console.log(
+      pc.green(
+        `✔ Configured ${modeLabel} publisher signing keys in ./certs & tci.config.json`
+      )
+    );
+  }
+
   syncInstallerMetadataAndSdk(cwd, targetDir, appConfig, true);
   writeInstallerAgentsMd(targetDir, template);
 
@@ -514,7 +522,9 @@ export async function runInit(options: InitOptions): Promise<void> {
   console.log(`  1. ${pc.bold(`cd installer && ${installCmd}`)}`);
   console.log(`  2. ${pc.bold(`${runCmd} installer:dev`)} (browser HMR preview with mock simulator)`);
   console.log(`     ${pc.gray('or')} ${pc.bold(`${execCmd} tci dev --tauri`)} (native Tauri window in TCI_DRY_RUN=1 sandbox)`);
-  console.log(`  3. ${pc.bold(`${runCmd} installer:build`)} (compile standalone *-Setup.exe)\n`);
+  console.log(
+    `  3. ${pc.bold(`cd .. && ${runCmd} installer:build`)} (compile standalone ${provisionedHybrid ? 'signed V4 Hybrid' : 'signed'} *-Setup.exe)\n`
+  );
 }
 
 export function copyDirSync(src: string, dest: string, includeDist = false): void {
