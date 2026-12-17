@@ -52,8 +52,8 @@ bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 
 ## Templates
 
-- `templates/react` (port `1421`): React 19 + Tailwind CSS + Lucide Icons
-- `templates/futuristic-3d` (port `1421`, aliases `3d`, `gaming`, `three`, `threejs`): Three.js WebGL + React + Web Audio SFX
+- `templates/react` (port `1421`): React 19 + Tailwind CSS + ElectricBorder / SpotlightCard / AuroraBackground
+- `templates/nebula-3d` (port `1421`, aliases `3d`, `nebula`, `spatial`, `three`, `futuristic-3d`): Three.js GLSL Shaders + Spatial Glass + Web Audio SFX
 - `templates/vanilla` (port `1422`): Zero-framework TypeScript/HTML/CSS
 - `templates/svelte` (port `1423`): Svelte 5 Runes (`$state`)
 - `templates/vue` (port `1424`): Vue 3 Composition API (`<script setup lang="ts">`)

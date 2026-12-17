@@ -389,6 +389,21 @@ pub fn get_system_info(
 
 #[tauri::command]
 pub fn validate_install_path(path: String, required_bytes: Option<u64>) -> PathValidation {
+    if path.len() > 1024 || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return PathValidation {
+            is_valid: false,
+            is_writable: false,
+            has_enough_space: false,
+            available_bytes: 0,
+            required_bytes: required_bytes.unwrap_or(0),
+            normalized_path: String::new(),
+            error_code: Some("INVALID_PATH".to_string()),
+            error_message: Some(
+                "Installation path exceeds 1024 bytes or contains forbidden control characters."
+                    .to_string(),
+            ),
+        };
+    }
     let manifest = get_authoritative_manifest();
     let req = required_bytes
         .filter(|&b| b > 0)
@@ -402,6 +417,14 @@ pub async fn select_folder(
     initial_path: Option<String>,
     app_name: Option<String>,
 ) -> Result<Option<String>, String> {
+    if let Some(ref init) = initial_path {
+        if init.len() > 1024 || init.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(
+                "INVALID_PATH: Initial path exceeds allowed length or contains invalid characters."
+                    .to_string(),
+            );
+        }
+    }
     let manifest = resolve_manifest(app_name.as_deref(), None, None);
     let picked = pick_folder_dialog(initial_path.as_deref())?;
     Ok(picked.map(|raw| {
@@ -446,6 +469,9 @@ pub fn kill_running(
     _executable_name: Option<String>,
     _install_dir: Option<String>,
 ) -> Result<(), String> {
+    if pids.as_ref().map(|v| v.len() > 256).unwrap_or(false) {
+        return Err("INVALID_ARGUMENT: Too many process IDs provided.".to_string());
+    }
     let _ = pids; // Ignore untrusted PIDs and install_dir from IPC!
     let manifest = get_authoritative_manifest();
     let exe = manifest
@@ -462,6 +488,51 @@ pub fn kill_running(
     })?;
 
     close_running_app_processes_strict(exe, &dir)
+}
+
+/// Validates IPC payload size & control-character bounds on `InstallOptions` before
+/// accessing the filesystem or launching installation side effects.
+pub fn validate_install_options_bounds(options: &InstallOptions) -> Result<(), String> {
+    let trimmed_dir = options.install_dir.trim();
+    if trimmed_dir.is_empty()
+        || trimmed_dir.len() > 1024
+        || trimmed_dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(
+            "INVALID_PATH: Installation directory is empty, exceeds 1024 bytes, or contains invalid control characters."
+                .to_string(),
+        );
+    }
+    if let Some(ref comps) = options.selected_components {
+        if comps.len() > 64 {
+            return Err("INVALID_ARGUMENT: Too many selected components (max 64).".to_string());
+        }
+        if comps.iter().any(|c| c.len() > 128) {
+            return Err(
+                "INVALID_ARGUMENT: Selected component identifier exceeds 128 bytes.".to_string(),
+            );
+        }
+    }
+    if let Some(ref ob) = options.onboarding_data {
+        let serialized = serde_json::to_vec(ob)
+            .map_err(|e| format!("INVALID_ARGUMENT: Invalid onboarding data payload: {}", e))?;
+        if serialized.len() > 65_536 {
+            return Err(
+                "INVALID_ARGUMENT: Onboarding data payload exceeds 64 KB limit.".to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn abort_with_rollback(tx: InstallTransaction, err: String) -> Result<(), String> {
+    let rb = tx.rollback();
+    INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    if rb.is_clean() {
+        Err(err)
+    } else {
+        Err(format!("{} (ROLLBACK_INCOMPLETE: {})", err, rb.summary()))
+    }
 }
 
 #[tauri::command]
@@ -481,6 +552,7 @@ pub fn execute_installation_flow<F>(
 where
     F: FnMut(InstallProgress),
 {
+    validate_install_options_bounds(&options)?;
     let authoritative = get_authoritative_manifest();
 
     #[cfg(not(debug_assertions))]
@@ -616,8 +688,7 @@ where
                     installed_certs.extend(pre_report.installed_certificates);
                 }
                 Err(e) => {
-                    tx.rollback();
-                    return Err(e);
+                    return abort_with_rollback(tx, e);
                 }
             }
         }
@@ -633,9 +704,7 @@ where
     ) {
         Ok(s) => s,
         Err(e) => {
-            tx.rollback();
-            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(e);
+            return abort_with_rollback(tx, e);
         }
     };
 
@@ -649,9 +718,7 @@ where
             .backup_or_track_file(&uninstaller_dest)
             .and_then(|_| write_stripped_uninstaller(&current_exe, &uninstaller_dest))
         {
-            tx.rollback();
-            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(e);
+            return abort_with_rollback(tx, e);
         }
     }
 
@@ -659,16 +726,12 @@ where
     if let Some(ref onboarding) = options.onboarding_data {
         let tci_dir = target_dir.join(".tci");
         if let Err(e) = verify_path_contained_no_reparse(&target_dir, &tci_dir) {
-            tx.rollback();
-            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(e);
+            return abort_with_rollback(tx, e);
         }
         match safe_create_dir_all(&target_dir, &tci_dir) {
             Ok(created_dirs) => tx.track_created_dirs(created_dirs),
             Err(e) => {
-                tx.rollback();
-                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(e);
+                return abort_with_rollback(tx, e);
             }
         }
         if let Ok(json) = serde_json::to_vec_pretty(onboarding) {
@@ -677,9 +740,7 @@ where
                 .backup_or_track_file(&onboarding_path)
                 .and_then(|_| atomic_write_file(&onboarding_path, &json))
             {
-                tx.rollback();
-                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(e);
+                return abort_with_rollback(tx, e);
             }
         }
     }
@@ -715,9 +776,7 @@ where
                     Some(&options.app_id),
                 )
             }) {
-                tx.rollback();
-                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(e);
+                return abort_with_rollback(tx, e);
             }
             let s = lnk_path.to_string_lossy().to_string();
             shortcuts_created.push(s);
@@ -740,9 +799,7 @@ where
                     Some(&options.app_id),
                 )
             }) {
-                tx.rollback();
-                INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(e);
+                return abort_with_rollback(tx, e);
             }
             let s = lnk_path.to_string_lossy().to_string();
             shortcuts_created.push(s);
@@ -781,9 +838,7 @@ where
     ) {
         Ok(snap) => snap,
         Err(e) => {
-            tx.rollback();
-            INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(e);
+            return abort_with_rollback(tx, e);
         }
     };
     tx.record_main_registry(reg_snapshot.clone());
@@ -805,9 +860,7 @@ where
                     installed_certs.push(entry);
                 }
                 Err(e) => {
-                    tx.rollback();
-                    INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return Err(e);
+                    return abort_with_rollback(tx, e);
                 }
             }
         }
@@ -817,9 +870,7 @@ where
                     installed_certs.extend(hook_report.installed_certificates);
                 }
                 Err(e) => {
-                    tx.rollback();
-                    INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return Err(e);
+                    return abort_with_rollback(tx, e);
                 }
             }
         }
@@ -865,9 +916,7 @@ where
         .and_then(|_| tx.backup_or_track_file(&manifest_file))
         .and_then(|_| write_install_manifest(&install_manifest))
     {
-        tx.rollback();
-        INSTALL_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
-        return Err(e);
+        return abort_with_rollback(tx, e);
     }
 
     // 10. Clean up stale files from prior version ONLY after everything succeeded, then commit transaction
@@ -1205,8 +1254,12 @@ pub fn run_declarative_hooks(
             Ok(report)
         }
         Err(err) => {
-            tx.rollback();
-            Err(err)
+            let rb = tx.rollback();
+            if rb.is_clean() {
+                Err(err)
+            } else {
+                Err(format!("{} (ROLLBACK_INCOMPLETE: {})", err, rb.summary()))
+            }
         }
     }
 }
@@ -1306,6 +1359,11 @@ pub async fn start_uninstallation(
     executable_name: Option<String>,
     on_progress: Channel<UninstallProgress>,
 ) -> Result<(), String> {
+    if options.install_dir.len() > 1024
+        || options.install_dir.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("INVALID_PATH: Invalid uninstall directory argument.".to_string());
+    }
     let manifest = resolve_manifest(app_name.as_deref(), Some(&options.app_id), None);
     options.app_id = manifest.app_id.clone();
 

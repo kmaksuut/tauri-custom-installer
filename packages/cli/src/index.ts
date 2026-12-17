@@ -24,7 +24,7 @@ export function createProgram(): Command {
   program
     .command('init')
     .description('Scaffold a custom installer UI workspace into ./installer')
-    .option('-t, --template <type>', 'UI template: react, futuristic-3d, svelte, vue, vanilla')
+    .option('-t, --template <type>', 'UI template: react, nebula-3d, svelte, vue, vanilla')
     .option('-n, --name <appName>', 'Override application name')
     .option('-m, --mode <scope>', 'Default install scope: perUser, perMachine, both')
     .option('-y, --yes', 'Skip interactive prompts and use recommended defaults')

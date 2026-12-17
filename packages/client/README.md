@@ -93,7 +93,7 @@ await store.init();
 import { useInstaller, useUninstall } from '@tauri-custom-installer/client/react';
 ```
 
-See [`templates/react`](../../templates/react/README.md) and [`templates/futuristic-3d`](../../templates/futuristic-3d/README.md) for complete UI implementations.
+See [`templates/react`](../../templates/react/README.md) and [`templates/nebula-3d`](../../templates/nebula-3d/README.md) for complete UI implementations.
 
 ## Browser Dev Simulator Scenarios
 

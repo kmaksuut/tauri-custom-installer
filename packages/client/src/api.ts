@@ -25,6 +25,13 @@ export function parseStructuredError(err: unknown): StructuredError {
       };
     }
   }
+  if (raw.includes('ROLLBACK_INCOMPLETE:')) {
+    return {
+      code: 'ROLLBACK_INCOMPLETE',
+      message: raw,
+      details: raw,
+    };
+  }
   return {
     code: 'INTERNAL_ERROR',
     message: raw,

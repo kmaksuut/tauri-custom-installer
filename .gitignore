@@ -18,6 +18,7 @@ node_modules/
 # Internal planning / scratch notes (do not push to GitHub)
 todo.md
 TODO.md
+PLANNED_FEATURES.md
 
 # Tauri & TCI generated build artifacts
 src-tauri/target/

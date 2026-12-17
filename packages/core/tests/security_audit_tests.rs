@@ -10,10 +10,10 @@ use tauri_custom_installer_core::certs::{
 };
 use tauri_custom_installer_core::commands::{
     is_allowed_hook_registry_key, run_declarative_hooks, run_declarative_hooks_in_tx,
-    validate_external_url,
+    validate_external_url, validate_install_options_bounds,
 };
 use tauri_custom_installer_core::extractor::{
-    check_extraction_limits, extract_payload_staged, request_cancel,
+    check_compression_ratio, check_extraction_limits, extract_payload_staged, request_cancel,
     sanitize_archive_entry_path, write_install_manifest,
 };
 use tauri_custom_installer_core::footer::{
@@ -28,7 +28,7 @@ use tauri_custom_installer_core::footer::{
     TCI_RUNTIME_PIN_RECORD_SIZE,
 };
 use tauri_custom_installer_core::models::{
-    HookAction, HookErrorPolicy, InstallManifest, UninstallOptions,
+    HookAction, HookErrorPolicy, InstallManifest, InstallOptions, UninstallOptions,
 };
 use tauri_custom_installer_core::process::{
     check_running_process_in_dir, close_running_app_processes_strict,
@@ -42,6 +42,7 @@ use tauri_custom_installer_core::transaction::InstallTransaction;
 use tauri_custom_installer_core::uninstaller::resolve_authoritative_uninstall_dir;
 
 static DRY_RUN_ENV_LOCK: Mutex<()> = Mutex::new(());
+static EXTRACTION_CANCEL_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir(PathBuf);
 
@@ -440,6 +441,9 @@ fn process_scope_fails_closed_for_missing_install_dir() {
 
 #[test]
 fn staged_extraction_rollback_restores_existing_files_and_deletes_new() {
+    let _cancel_guard = EXTRACTION_CANCEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("tci-tx-rollback");
     let target = dir.path().join("AppRoot");
     fs::create_dir_all(&target).unwrap();
@@ -585,6 +589,9 @@ fn safe_fs_handle_primitives_and_copy_hook_enforce_containment() {
 
 #[test]
 fn archive_parser_rejects_malformed_bombs_symlinks_and_traversal_in_real_archives() {
+    let _cancel_guard = EXTRACTION_CANCEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let dir = TempDir::new("tci-archive-parser");
 
     // 1. Empty / truncated / corrupted payloads
@@ -809,6 +816,9 @@ fn safe_fs_blocks_ntfs_junction_escapes_and_concurrent_races() {
     let victim_outside = outside.join("victim.txt");
     fs::write(&victim_outside, b"DO_NOT_TOUCH").unwrap();
 
+    let _cancel_guard = EXTRACTION_CANCEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let junction = root.join("junc");
     create_ntfs_junction(&junction, &outside).expect("create NTFS junction");
 
@@ -957,6 +967,10 @@ fn unified_transaction_rolls_back_hooks_backups_registry_and_drop() {
         let _ = hkcu.delete_subkey_all(format!(r"Software\tci-sandbox\TciTxTestNew_{}", std::process::id()));
     }
 
+    // Note: Keep consistent lock order if acquiring multiple mutexes
+    let _cancel_guard = EXTRACTION_CANCEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // Build an extraction ZIP that overwrites `shared.txt` and adds `app.exe`
     let mut zip_buf = Vec::new();
     {
@@ -1406,4 +1420,155 @@ fn sanitizer_and_hook_registry_namespace_hardening() {
     assert!(is_allowed_hook_registry_key(
         r"software\wow6432node\acmecorp\myapp\settings"
     ));
+}
+
+#[test]
+fn archive_trailing_dots_spaces_case_collisions_and_ratio_bombs_rejected() {
+    let _cancel_guard = EXTRACTION_CANCEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("tci-audit-remediation");
+
+    // 1. Windows trailing dots, trailing spaces, and ASCII control characters
+    assert!(sanitize_archive_entry_path(".tci./manifest.json").is_none());
+    assert!(sanitize_archive_entry_path(".tci /manifest.json").is_none());
+    assert!(sanitize_archive_entry_path("bin/app.exe.").is_none());
+    assert!(sanitize_archive_entry_path("bin/app.exe ").is_none());
+    assert!(sanitize_archive_entry_path("bin/bad\x07.txt").is_none());
+    assert!(sanitize_archive_entry_path("bin/bad\x7f.txt").is_none());
+    assert!(sanitize_archive_entry_path(".tci/certs/corp-root.cer").is_some());
+    assert!(sanitize_archive_entry_path("sub/app.v1.2.dll").is_some());
+
+    // 2. Duplicate / case-colliding entries in ZIP fail hard and roll back cleanly
+    let mut zip_collide = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_collide));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("App.exe", opts).unwrap();
+        zw.write_all(b"FIRST").unwrap();
+        zw.start_file("app.exe", opts).unwrap();
+        zw.write_all(b"SECOND").unwrap();
+        zw.finish().unwrap();
+    }
+    let zip_collide_dir = dir.path().join("zip_collide");
+    let err_zip = extract_payload_staged(Cursor::new(zip_collide), &zip_collide_dir, None, |_| {})
+        .err()
+        .expect("Case-colliding ZIP entries must fail");
+    assert!(err_zip.contains("duplicate or case-colliding"));
+    assert!(!zip_collide_dir.join("App.exe").exists());
+    assert!(!zip_collide_dir.join("app.exe").exists());
+
+    // 3. Duplicate / case-colliding entries in TAR.ZST fail hard and roll back cleanly
+    let mut tar_collide = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_collide);
+        let p1 = b"CFG_A";
+        let mut h1 = tar::Header::new_gnu();
+        h1.set_size(p1.len() as u64);
+        h1.set_mode(0o644);
+        h1.set_cksum();
+        builder
+            .append_data(&mut h1, "Config/Settings.json", &p1[..])
+            .unwrap();
+
+        let p2 = b"CFG_B";
+        let mut h2 = tar::Header::new_gnu();
+        h2.set_size(p2.len() as u64);
+        h2.set_mode(0o644);
+        h2.set_cksum();
+        builder
+            .append_data(&mut h2, "config/settings.json", &p2[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let zst_collide = zstd::stream::encode_all(Cursor::new(tar_collide), 3).unwrap();
+    let tar_collide_dir = dir.path().join("tar_collide");
+    let err_tar = extract_payload_staged(Cursor::new(zst_collide), &tar_collide_dir, None, |_| {})
+        .err()
+        .expect("Case-colliding TAR entries must fail");
+    assert!(err_tar.contains("duplicate or case-colliding"));
+    assert!(!tar_collide_dir.join("Config").exists());
+
+    // 4. Compression ratio bomb guard (unit + real compressed ZIP)
+    assert!(check_compression_ratio(100, 2_000_000).is_err());
+    assert!(check_compression_ratio(0, 2_000_000).is_err());
+    assert!(check_compression_ratio(500_000, 2_000_000).is_ok());
+
+    let mut bomb_zip = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut bomb_zip));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(9));
+        zw.start_file("bomb.bin", opts).unwrap();
+        zw.write_all(&vec![0u8; 2 * 1024 * 1024]).unwrap();
+        zw.finish().unwrap();
+    }
+    let bomb_dir = dir.path().join("bomb_zip");
+    let err_bomb = extract_payload_staged(Cursor::new(bomb_zip), &bomb_dir, None, |_| {})
+        .err()
+        .expect("High compression ratio ZIP bomb must be rejected");
+    assert!(err_bomb.contains("compression ratio"));
+    assert!(!bomb_dir.join("bomb.bin").exists());
+}
+
+#[test]
+fn rollback_report_is_clean_and_ipc_bounds_enforced() {
+    let dir = TempDir::new("tci-rollback-bounds");
+    let target = dir.path().join("target_app");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), b"OLD_DATA").unwrap();
+
+    // Clean transaction rollback leaves backup dirs deleted and returns clean RollbackReport
+    let mut tx = InstallTransaction::begin(
+        target.clone(),
+        "com.test.rollback".to_string(),
+        "Rollback Test".to_string(),
+        "app.exe".to_string(),
+        "perUser".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let keep = target.join("keep.txt");
+    tx.backup_or_track_file(&keep).unwrap();
+    fs::write(&keep, b"NEW_DATA").unwrap();
+    let rb = tx.rollback();
+    assert!(rb.is_clean(), "Expected clean rollback, got: {:?}", rb.failures);
+    assert_eq!(fs::read(&keep).unwrap(), b"OLD_DATA");
+    assert!(!target.join(".tci-tx-backup").exists());
+
+    // IPC InstallOptions bounds enforcement
+    let valid_opts = InstallOptions {
+        app_name: "Demo".to_string(),
+        app_id: "com.demo".to_string(),
+        app_version: "1.0.0".to_string(),
+        publisher: "Pub".to_string(),
+        executable_name: "demo.exe".to_string(),
+        install_dir: target.to_string_lossy().to_string(),
+        install_scope: None,
+        create_desktop_shortcut: true,
+        create_start_menu_shortcut: true,
+        auto_launch_on_startup: false,
+        launch_after_install: true,
+        add_to_path: None,
+        selected_components: Some(vec!["core".to_string()]),
+        onboarding_data: Some(serde_json::json!({ "theme": "dark" })),
+    };
+    assert!(validate_install_options_bounds(&valid_opts).is_ok());
+
+    let mut bad_dir = valid_opts.clone();
+    bad_dir.install_dir = "C:\\".repeat(400);
+    assert!(validate_install_options_bounds(&bad_dir).is_err());
+
+    let mut bad_ctrl = valid_opts.clone();
+    bad_ctrl.install_dir = "C:\\Apps\\Demo\x00Evil".to_string();
+    assert!(validate_install_options_bounds(&bad_ctrl).is_err());
+
+    let mut bad_comps = valid_opts.clone();
+    bad_comps.selected_components = Some((0..65).map(|i| format!("c{}", i)).collect());
+    assert!(validate_install_options_bounds(&bad_comps).is_err());
+
+    let mut bad_onboarding = valid_opts;
+    bad_onboarding.onboarding_data = Some(serde_json::json!({ "blob": "a".repeat(70_000) }));
+    assert!(validate_install_options_bounds(&bad_onboarding).is_err());
 }

@@ -28,13 +28,13 @@ Scaffolds an installer UI directory (`./installer` by default), writes `tci.conf
 
 ```bash
 bunx tci init --template react
-bunx tci init --template futuristic-3d
+bunx tci init --template nebula-3d
 bunx tci init --template svelte
 bunx tci init --template vue
 bunx tci init --template vanilla
 ```
 
-- **Template aliases**: `3d`, `gaming`, `gaming-3d`, `three`, `threejs`, `futuristic` resolve cleanly to `futuristic-3d`.
+- **Template aliases**: `3d`, `nebula`, `spatial`, `gaming`, `gaming-3d`, `three`, `threejs`, `futuristic`, `futuristic-3d` resolve cleanly to `nebula-3d`.
 - **Flags**:
   - `-t, --template <type>` — UI starter template
   - `-n, --name <appName>` — Override application display name
@@ -50,7 +50,7 @@ cd installer && bun install   # or: npm install
 
 ### `tci dev [--tauri]`
 
-- **Browser HMR simulator (`bunx tci dev`)**: Starts Vite in `./installer` (`react` / `futuristic-3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) with `@tauri-custom-installer/client` mock scenarios (`?scenario=success|app_running|already_installed_upgrade|insufficient_space|uninstall`).
+- **Browser HMR simulator (`bunx tci dev`)**: Starts Vite in `./installer` (`react` / `nebula-3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) with `@tauri-custom-installer/client` mock scenarios (`?scenario=success|app_running|already_installed_upgrade|insufficient_space|uninstall`).
 - **Native Windows sandbox (`bunx tci dev --tauri`)**: Automatically locates your local `@tauri-apps/cli` (`node_modules/.bin/tauri.exe` on Bun, `tauri.cmd` on npm/pnpm/yarn), global `tauri`, or `cargo tauri`, and launches the real frameless Tauri v2 window with **`TCI_DRY_RUN=1`** (registry writes isolated under `HKCU\Software\tci-sandbox\...` and CryptoAPI cert enrollment in validated no-op mode).
 
 ### `tci build`

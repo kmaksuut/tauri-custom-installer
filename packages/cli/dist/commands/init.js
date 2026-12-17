@@ -22,7 +22,7 @@ const picocolors_1 = __importDefault(require("picocolors"));
 const config_1 = require("../utils/config");
 exports.AVAILABLE_TEMPLATES = [
     'react',
-    'futuristic-3d',
+    'nebula-3d',
     'svelte',
     'vue',
     'vanilla',
@@ -74,8 +74,11 @@ function normalizeTemplateName(template) {
         lower === 'gaming-3d' ||
         lower === 'three' ||
         lower === 'threejs' ||
-        lower === 'futuristic') {
-        return 'futuristic-3d';
+        lower === 'futuristic' ||
+        lower === 'futuristic-3d' ||
+        lower === 'nebula' ||
+        lower === 'spatial') {
+        return 'nebula-3d';
     }
     return lower;
 }
@@ -376,8 +379,8 @@ async function runInit(options) {
         }
         else {
             const frameworkMap = {
-                'React 19 + Tailwind CSS + Lucide (Recommended)': 'react',
-                'Futuristic 3D Gaming (Three.js WebGL Hologram + Audio SFX)': 'futuristic-3d',
+                'React 19 + ElectricBorder + Spotlight UI (Recommended)': 'react',
+                'Nebula 3D Spatial (Three.js Shaders + Spatial Glass UI + Audio)': 'nebula-3d',
                 'Svelte 5 + TypeScript': 'svelte',
                 'Vue 3 + TypeScript': 'vue',
                 'Vanilla HTML/CSS/TypeScript': 'vanilla',

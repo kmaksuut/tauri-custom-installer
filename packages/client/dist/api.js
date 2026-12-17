@@ -14,6 +14,13 @@ export function parseStructuredError(err) {
             };
         }
     }
+    if (raw.includes('ROLLBACK_INCOMPLETE:')) {
+        return {
+            code: 'ROLLBACK_INCOMPLETE',
+            message: raw,
+            details: raw,
+        };
+    }
     return {
         code: 'INTERNAL_ERROR',
         message: raw,

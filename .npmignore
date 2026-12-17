@@ -31,3 +31,5 @@ llms-full.txt
 .claude/
 .cursor/
 packages/core/fuzz/
+PLANNED_FEATURES.md
+docs/

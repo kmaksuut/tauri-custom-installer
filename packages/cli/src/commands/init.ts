@@ -6,7 +6,7 @@ import { type AppConfig, detectAppConfig, detectPackageManager } from '../utils/
 
 export const AVAILABLE_TEMPLATES = [
   'react',
-  'futuristic-3d',
+  'nebula-3d',
   'svelte',
   'vue',
   'vanilla',
@@ -72,9 +72,12 @@ export function normalizeTemplateName(template: string): string {
     lower === 'gaming-3d' ||
     lower === 'three' ||
     lower === 'threejs' ||
-    lower === 'futuristic'
+    lower === 'futuristic' ||
+    lower === 'futuristic-3d' ||
+    lower === 'nebula' ||
+    lower === 'spatial'
   ) {
-    return 'futuristic-3d';
+    return 'nebula-3d';
   }
   return lower;
 }
@@ -406,8 +409,8 @@ export async function runInit(options: InitOptions): Promise<void> {
       template = 'react';
     } else {
       const frameworkMap: Record<string, string> = {
-        'React 19 + Tailwind CSS + Lucide (Recommended)': 'react',
-        'Futuristic 3D Gaming (Three.js WebGL Hologram + Audio SFX)': 'futuristic-3d',
+        'React 19 + ElectricBorder + Spotlight UI (Recommended)': 'react',
+        'Nebula 3D Spatial (Three.js Shaders + Spatial Glass UI + Audio)': 'nebula-3d',
         'Svelte 5 + TypeScript': 'svelte',
         'Vue 3 + TypeScript': 'vue',
         'Vanilla HTML/CSS/TypeScript': 'vanilla',

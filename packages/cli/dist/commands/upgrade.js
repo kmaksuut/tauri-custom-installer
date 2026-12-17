@@ -19,7 +19,7 @@ function detectInstalledTemplate(targetDir, tciTemplate) {
             const pkg = JSON.parse(node_fs_1.default.readFileSync(pkgPath, 'utf8'));
             const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
             if (deps.three)
-                return 'futuristic-3d';
+                return 'nebula-3d';
             if (deps.react)
                 return 'react';
             if (deps.svelte)

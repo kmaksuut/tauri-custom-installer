@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-green.svg)](./SECURITY.md)
+[![Wiki](https://img.shields.io/badge/Docs-GitHub%20Wiki-cyan.svg)](https://github.com/kmaksuut/tauri-custom-installer/wiki)
 [![LLMs](https://img.shields.io/badge/AI-llms.txt-purple.svg)](./llms.txt)
 
 Build fast, customizable, web-powered **Windows Self-Extracting (SFX V3 / Hybrid Post-Quantum V4) installers** for **Tauri v2** applications—without NSIS, Inno Setup, or WebView bootstrapper bloat.
@@ -52,8 +53,8 @@ Run `init` inside your Tauri v2 project and pick the framework you love:
 
 | Template | Alias(es) | Framework Stack | Features | Guide |
 | --- | --- | --- | --- | --- |
-| `react` *(default)* | — | React 19 + Tailwind CSS | Glassmorphism, Lucide Icons, `useInstaller` hook | [React Guide](./templates/react/README.md) |
-| `futuristic-3d` | `3d`, `gaming`, `gaming-3d`, `three`, `threejs` | Three.js + WebGL + React | Interactive 3D core, procedural Web Audio SFX, fallback guard | [3D Guide](./templates/futuristic-3d/README.md) |
+| `react` *(default)* | — | React 19 + Tailwind CSS | ReactBits-inspired `ElectricBorder`, `SpotlightCard`, `AuroraBackground`, `ClickSpark`, step sidebar | [React Guide](./templates/react/README.md) |
+| `nebula-3d` | `3d`, `nebula`, `spatial`, `gaming`, `three`, `threejs`, `futuristic-3d` | Three.js Shaders + WebGL + React | GLSL volumetric plasma core, iridescent crystal, 3D progress arc, Web Audio SFX, fallback guard | [Nebula 3D Guide](./templates/nebula-3d/README.md) |
 | `svelte` | — | **Svelte 5 Runes** (`$state`) | Ultra-light reactive wizard, minimal bundle size | [Svelte Guide](./templates/svelte/README.md) |
 | `vue` | — | Vue 3 Composition API | `<script setup lang="ts">`, Vue reactivity | [Vue Guide](./templates/vue/README.md) |
 | `vanilla` | — | Zero-Framework HTML/CSS/TS | Smallest possible binary footprint | [Vanilla Guide](./templates/vanilla/README.md) |
@@ -87,8 +88,8 @@ bunx @tauri-custom-installer/cli@latest init --template svelte
 # Or using npx:
 npx @tauri-custom-installer/cli@latest init --template svelte
 
-# Other templates (react [default], futuristic-3d / 3d, vue, vanilla):
-# bunx @tauri-custom-installer/cli@latest init --template futuristic-3d
+# Other templates (react [default], nebula-3d / 3d, vue, vanilla):
+# bunx @tauri-custom-installer/cli@latest init --template nebula-3d
 # bunx @tauri-custom-installer/cli@latest init --template react
 ```
 
@@ -120,7 +121,7 @@ bunx tci dev            # or: bun run installer:dev / npx tci dev
 ```
 
 Open your template's local Vite URL and append `?scenario=<name>` to test every edge case without compiling Rust:
-- **Template dev ports**: `react` & `futuristic-3d` → `http://localhost:1421`, `vanilla` → `http://localhost:1422`, `svelte` → `http://localhost:1423`, `vue` → `http://localhost:1424`.
+- **Template dev ports**: `react` & `nebula-3d` → `http://localhost:1421`, `vanilla` → `http://localhost:1422`, `svelte` → `http://localhost:1423`, `vue` → `http://localhost:1424`.
 - `?scenario=success` — Normal clean install flow.
 - `?scenario=app_running` — App process currently running; tests PID termination prompt.
 - `?scenario=already_installed_upgrade` — Existing installation detected; upgrade flow.

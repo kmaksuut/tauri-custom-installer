@@ -77,7 +77,7 @@ jobs:
           Push-Location packages/cli; try { npm pack --dry-run --ignore-scripts } finally { Pop-Location }
 
   build-templates:
-    name: Template Frontend Builds (React, Futuristic 3D, Svelte, Vue, Vanilla)
+    name: Template Frontend Builds (React, Nebula 3D, Svelte, Vue, Vanilla)
     needs: test-client-and-cli
     runs-on: windows-latest
     steps:
@@ -93,9 +93,9 @@ jobs:
         run: |
           cd templates/react
           bun run build
-      - name: Build Futuristic 3D Template
+      - name: Build Nebula 3D Template
         run: |
-          cd templates/futuristic-3d
+          cd templates/nebula-3d
           bun run build
       - name: Build Svelte 5 Template
         run: |

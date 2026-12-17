@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use crate::footer::{
 use crate::models::{AppManifest, InstallManifest, InstallProgress, InstalledFileEntry};
 use crate::safe_fs::{
     atomic_write_file, is_reparse_point, safe_create_dir_all, safe_create_file, safe_open_read,
-    safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
+    safe_remove_dir_tree, safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
 };
 
 static EMBEDDED_PAYLOAD: OnceLock<&'static [u8]> = OnceLock::new();
@@ -25,6 +25,48 @@ const MAX_SINGLE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GB per file
 const MAX_TOTAL_EXTRACTED_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GB total extracted payload
 const MAX_FILE_COUNT: usize = 50_000;
 const MAX_ENTRY_PATH_LEN: usize = 1024;
+pub const MAX_COMPRESSION_RATIO: u64 = 1000;
+pub const RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024; // 1 MB threshold before ratio check
+
+#[inline]
+pub fn check_compression_ratio(
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+) -> Result<(), String> {
+    if uncompressed_bytes >= RATIO_CHECK_MIN_BYTES {
+        let too_high = uncompressed_bytes
+            .checked_div(compressed_bytes)
+            .is_none_or(|ratio| ratio > MAX_COMPRESSION_RATIO);
+        if too_high {
+            return Err(
+                "SECURITY: Archive entry exceeds maximum safe compression ratio (potential archive bomb)."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Summary returned by transaction / staged rollback operations so partial rollback failures
+/// are explicitly surfaced instead of silently discarded.
+#[derive(Debug, Clone, Default)]
+pub struct RollbackReport {
+    pub failures: Vec<String>,
+}
+
+impl RollbackReport {
+    pub fn is_clean(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.failures.is_empty() {
+            String::new()
+        } else {
+            self.failures.join("; ")
+        }
+    }
+}
 
 #[inline]
 pub fn check_extraction_limits(
@@ -70,55 +112,97 @@ pub struct StagedExtraction {
 
 impl StagedExtraction {
     pub fn commit(mut self) {
-        let _ = fs::remove_dir_all(&self.backup_dir);
+        let _ = safe_remove_dir_tree(&self.target_dir, &self.backup_dir);
         self.committed = true;
     }
 
-    pub fn rollback(mut self) {
-        self.rollback_inner();
+    pub fn rollback(mut self) -> RollbackReport {
+        let report = self.rollback_inner();
         self.committed = true;
+        report
     }
 
-    fn rollback_inner(&mut self) {
+    fn rollback_inner(&mut self) -> RollbackReport {
+        let mut report = RollbackReport::default();
+
         for f in self.created_files.iter().rev() {
-            let _ = safe_remove_file(&self.target_dir, f);
+            if let Err(e) = safe_remove_file(&self.target_dir, f) {
+                report
+                    .failures
+                    .push(format!("Failed removing created file {:?}: {}", f, e));
+            }
         }
+
         for (backup_path, original_path) in self.backed_up_files.iter().rev() {
-            if backup_path.exists() {
-                if verify_path_contained_no_reparse(&self.target_dir, original_path).is_err() {
+            if fs::symlink_metadata(backup_path).is_ok() {
+                if let Err(e) = verify_path_contained_no_reparse(&self.target_dir, original_path)
+                    .and_then(|_| verify_path_contained_no_reparse(&self.target_dir, backup_path))
+                {
+                    report.failures.push(format!(
+                        "Unsafe backup/restore path ({:?} -> {:?}): {}",
+                        backup_path, original_path, e
+                    ));
                     continue;
                 }
                 if let Some(p) = original_path.parent() {
                     if p != self.target_dir {
-                        let _ = safe_create_dir_all(&self.target_dir, p);
+                        if let Err(e) = safe_create_dir_all(&self.target_dir, p) {
+                            report.failures.push(format!(
+                                "Failed preparing parent dir {:?} during restore: {}",
+                                p, e
+                            ));
+                            continue;
+                        }
                     }
                 }
-                if fs::rename(backup_path, original_path).is_err() {
-                    if let (Ok(mut src), Ok(mut dst)) = (
-                        File::open(backup_path),
-                        safe_create_file(&self.target_dir, original_path),
-                    ) {
-                        if io::copy(&mut src, &mut dst).is_ok() {
-                            let _ = dst.sync_all();
-                        }
+                let restore_res = (|| -> Result<(), String> {
+                    let mut src = safe_open_read(&self.target_dir, backup_path)?;
+                    let mut dst = safe_create_file(&self.target_dir, original_path)?;
+                    io::copy(&mut src, &mut dst).map_err(|e| {
+                        format!("Failed copying backup {:?} -> {:?}: {}", backup_path, original_path, e)
+                    })?;
+                    dst.sync_all().map_err(|e| {
+                        format!("Failed flushing restored file {:?}: {}", original_path, e)
+                    })?;
+                    drop(src);
+                    let _ = safe_remove_file(&self.target_dir, backup_path)?;
+                    Ok(())
+                })();
+                if let Err(e) = restore_res {
+                    report.failures.push(e);
+                }
+            }
+        }
+
+        if let Err(e) = safe_remove_dir_tree(&self.target_dir, &self.backup_dir) {
+            report
+                .failures
+                .push(format!("Failed removing backup directory {:?}: {}", self.backup_dir, e));
+        }
+        for d in self.created_dirs.iter().rev() {
+            if fs::symlink_metadata(d).is_ok() {
+                if let Err(e) = safe_remove_empty_dir(&self.target_dir, d) {
+                    if d.exists() {
+                        report
+                            .failures
+                            .push(format!("Failed removing created directory {:?}: {}", d, e));
                     }
                 }
             }
         }
-        let _ = fs::remove_dir_all(&self.backup_dir);
-        for d in self.created_dirs.iter().rev() {
-            let _ = safe_remove_empty_dir(&self.target_dir, d);
-        }
-        if !self.dir_existed_before {
+        if !self.dir_existed_before && self.target_dir.exists() && !is_reparse_point(&self.target_dir)
+        {
             let _ = fs::remove_dir(&self.target_dir);
         }
+
+        report
     }
 }
 
 impl Drop for StagedExtraction {
     fn drop(&mut self) {
         if !self.committed {
-            self.rollback_inner();
+            let _ = self.rollback_inner();
         }
     }
 }
@@ -239,7 +323,14 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
         match comp {
             Component::Normal(os_str) => {
                 let seg = os_str.to_string_lossy();
-                if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+                if seg.is_empty()
+                    || seg == "."
+                    || seg == ".."
+                    || seg.contains(':')
+                    || seg.ends_with('.')
+                    || seg.ends_with(' ')
+                    || seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+                {
                     return None;
                 }
                 let seg_lower = seg.trim().to_ascii_lowercase();
@@ -368,7 +459,8 @@ where
         .map_err(|e| format!("Failed to create destination directory {:?}: {}", target_dir, e))?;
 
     let backup_dir = target_dir.join(".tci-backup");
-    let _ = fs::remove_dir_all(&backup_dir);
+    safe_remove_dir_tree(target_dir, &backup_dir)
+        .map_err(|e| format!("Failed clearing stale backup directory: {}", e))?;
 
     let mut created_files: Vec<PathBuf> = Vec::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
@@ -424,8 +516,12 @@ where
             Ok(staged)
         }
         Err(err) => {
-            staged.rollback();
-            Err(err)
+            let rb = staged.rollback();
+            if rb.is_clean() {
+                Err(err)
+            } else {
+                Err(format!("{} (ROLLBACK_INCOMPLETE: {})", err, rb.summary()))
+            }
         }
     }
 }
@@ -455,6 +551,7 @@ where
     let mut files_completed: usize = 0;
     let start_time = Instant::now();
     let mut last_emit = Instant::now();
+    let mut seen_files_lower: HashSet<String> = HashSet::new();
 
     let entries = archive
         .entries()
@@ -494,6 +591,13 @@ where
         if entry_type.is_dir() {
             ensure_dir_tracked(&out_path, target_dir, created_dirs, manifest_dirs)?;
             continue;
+        }
+
+        if !seen_files_lower.insert(rel_str.to_ascii_lowercase()) {
+            return Err(format!(
+                "SECURITY: Archive contains duplicate or case-colliding path '{}'.",
+                rel_str
+            ));
         }
 
         if let Some(parent) = out_path.parent() {
@@ -604,6 +708,7 @@ where
     let mut files_completed: usize = 0;
     let start_time = Instant::now();
     let mut last_emit = Instant::now();
+    let mut seen_files_lower: HashSet<String> = HashSet::new();
 
     for i in 0..total_files {
         if is_cancelled() {
@@ -633,6 +738,15 @@ where
         if file.is_dir() {
             ensure_dir_tracked(&out_path, target_dir, created_dirs, manifest_dirs)?;
         } else {
+            if !seen_files_lower.insert(rel_str.to_ascii_lowercase()) {
+                return Err(format!(
+                    "SECURITY: Archive contains duplicate or case-colliding path '{}'.",
+                    rel_str
+                ));
+            }
+            let entry_compressed_size = file.compressed_size();
+            check_compression_ratio(entry_compressed_size, file.size())?;
+
             if let Some(parent) = out_path.parent() {
                 ensure_dir_tracked(parent, target_dir, created_dirs, manifest_dirs)?;
             }
@@ -667,6 +781,7 @@ where
                 bytes_extracted = bytes_extracted.saturating_add(n as u64);
                 file_size += n as u64;
                 check_extraction_limits(file_size, bytes_extracted, files_completed)?;
+                check_compression_ratio(entry_compressed_size, file_size)?;
                 io::Write::write_all(&mut outfile, &buffer[..n])
                     .map_err(|e| format!("Failed writing file {}: {}", raw_name, e))?;
 
@@ -765,21 +880,15 @@ fn backup_if_exists(
         })?;
         let b_path = backup_dir.join(rel);
         if let Some(p) = b_path.parent() {
-            fs::create_dir_all(p)
+            safe_create_dir_all(target_root, p)
                 .map_err(|e| format!("Failed creating backup directory {:?}: {}", p, e))?;
         }
-        if fs::rename(out_path, &b_path).is_err() {
-            let mut src = safe_open_read(target_root, out_path)?;
-            let mut dst = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&b_path)
-                .map_err(|e| format!("Failed creating backup file {:?}: {}", b_path, e))?;
-            io::copy(&mut src, &mut dst)
-                .map_err(|e| format!("Failed copying {:?} to backup {:?}: {}", out_path, b_path, e))?;
-            dst.sync_all()
-                .map_err(|e| format!("Failed flushing backup {:?}: {}", b_path, e))?;
-        }
+        let mut src = safe_open_read(target_root, out_path)?;
+        let mut dst = safe_create_file(target_root, &b_path)?;
+        io::copy(&mut src, &mut dst)
+            .map_err(|e| format!("Failed copying {:?} to backup {:?}: {}", out_path, b_path, e))?;
+        dst.sync_all()
+            .map_err(|e| format!("Failed flushing backup {:?}: {}", b_path, e))?;
         backed_up_files.push((b_path, out_path.to_path_buf()));
         return Ok(());
     }

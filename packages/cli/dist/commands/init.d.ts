@@ -1,5 +1,5 @@
 import { type AppConfig } from '../utils/config';
-export declare const AVAILABLE_TEMPLATES: readonly ["react", "futuristic-3d", "svelte", "vue", "vanilla"];
+export declare const AVAILABLE_TEMPLATES: readonly ["react", "nebula-3d", "svelte", "vue", "vanilla"];
 export interface InitOptions {
     template?: string;
     name?: string;

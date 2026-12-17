@@ -2,12 +2,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use crate::certs::remove_certificate_by_thumbprint;
-use crate::extractor::StagedExtraction;
+use crate::commands::is_process_elevated;
+use crate::extractor::{RollbackReport, StagedExtraction};
 use crate::models::{InstalledCertificateEntry, RegistrySnapshot};
 use crate::registry::restore_and_remove_registry_entries;
 use crate::safe_fs::{
-    atomic_write_file, is_reparse_point, safe_create_dir_all, safe_create_file, safe_open_read,
-    safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
+    atomic_write_file, create_restricted_directory, is_reparse_point, safe_create_dir_all,
+    safe_create_file, safe_open_read, safe_remove_dir_tree, safe_remove_empty_dir,
+    safe_remove_file, verify_path_contained_no_reparse,
 };
 
 #[derive(Debug, Clone)]
@@ -87,6 +89,7 @@ pub struct InstallTransaction {
     pub file_associations: Vec<String>,
     tx_backup_dir: PathBuf,
     fallback_backup_dir: PathBuf,
+    elevated: bool,
     next_backup_id: u64,
     dir_existed_before: bool,
     undo_ops: Vec<TxUndoOp>,
@@ -106,12 +109,30 @@ impl InstallTransaction {
     ) -> Self {
         let dir_existed_before = target_dir.exists();
         let tx_backup_dir = target_dir.join(".tci-tx-backup");
+        let elevated = is_process_elevated();
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let fallback_backup_dir =
-            std::env::temp_dir().join(format!("tci-tx-ext-{}-{}", std::process::id(), nonce));
+        let fallback_base = if elevated {
+            #[cfg(target_os = "windows")]
+            {
+                std::env::var_os("ProgramData")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("Temp")))
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("tci-tx-backup")
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                std::env::temp_dir().join("tci-tx-backup")
+            }
+        } else {
+            dirs::data_local_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("tci-tx-backup")
+        };
+        let fallback_backup_dir = fallback_base.join(format!("tx-{}-{}", std::process::id(), nonce));
 
         Self {
             target_dir,
@@ -123,6 +144,7 @@ impl InstallTransaction {
             file_associations,
             tx_backup_dir,
             fallback_backup_dir,
+            elevated,
             next_backup_id: 0,
             dir_existed_before,
             undo_ops: Vec::new(),
@@ -159,29 +181,51 @@ impl InstallTransaction {
     }
 
     fn ensure_backup_dir(&mut self, prefer_target_dir: bool) -> Result<PathBuf, String> {
-        let chosen = if prefer_target_dir && self.target_dir.exists() {
+        if prefer_target_dir && self.target_dir.exists() {
             if is_reparse_point(&self.target_dir) {
                 return Err(format!(
                     "SECURITY: Target directory {:?} is a reparse point.",
                     self.target_dir
                 ));
             }
-            &self.tx_backup_dir
-        } else {
-            &self.fallback_backup_dir
-        };
+            if is_reparse_point(&self.tx_backup_dir) {
+                return Err(format!(
+                    "SECURITY: Backup directory {:?} is a reparse point.",
+                    self.tx_backup_dir
+                ));
+            }
+            safe_create_dir_all(&self.target_dir, &self.tx_backup_dir)?;
+            return Ok(self.tx_backup_dir.clone());
+        }
 
-        if is_reparse_point(chosen) {
+        if let Some(parent) = self.fallback_backup_dir.parent() {
+            if is_reparse_point(parent) {
+                return Err(format!(
+                    "SECURITY: Backup container {:?} is a reparse point.",
+                    parent
+                ));
+            }
+            if !parent.exists() {
+                if let Some(grand) = parent.parent() {
+                    if !grand.exists() {
+                        fs::create_dir_all(grand).map_err(|e| {
+                            format!("Failed preparing backup container {:?}: {}", grand, e)
+                        })?;
+                    }
+                }
+                create_restricted_directory(parent, self.elevated)?;
+            }
+        }
+        if is_reparse_point(&self.fallback_backup_dir) {
             return Err(format!(
                 "SECURITY: Backup directory {:?} is a reparse point.",
-                chosen
+                self.fallback_backup_dir
             ));
         }
-        if !chosen.exists() {
-            fs::create_dir_all(chosen)
-                .map_err(|e| format!("Failed creating transaction backup dir {:?}: {}", chosen, e))?;
+        if !self.fallback_backup_dir.exists() {
+            create_restricted_directory(&self.fallback_backup_dir, self.elevated)?;
         }
-        Ok(chosen.clone())
+        Ok(self.fallback_backup_dir.clone())
     }
 
     /// Backs up an existing regular file inside `target_dir` before overwrite, or tracks it for
@@ -303,85 +347,146 @@ impl InstallTransaction {
                 staged.commit();
             }
         }
-        let _ = fs::remove_dir_all(&self.tx_backup_dir);
-        let _ = fs::remove_dir_all(&self.fallback_backup_dir);
+        let _ = safe_remove_dir_tree(&self.target_dir, &self.tx_backup_dir);
+        let _ = safe_remove_dir_tree(&self.fallback_backup_dir, &self.fallback_backup_dir);
         self.committed = true;
     }
 
     /// Rolls back all side effects in reverse LIFO order:
     /// post-install hooks -> registry -> certificates -> shortcuts -> auxiliary files ->
     /// staged extraction & backup restore -> pre-install hooks.
-    pub fn rollback(mut self) {
-        self.rollback_inner();
+    pub fn rollback(mut self) -> RollbackReport {
+        let report = self.rollback_inner();
         self.committed = true;
+        report
     }
 
-    fn rollback_inner(&mut self) {
+    fn rollback_inner(&mut self) -> RollbackReport {
+        let mut report = RollbackReport::default();
+
         while let Some(op) = self.undo_ops.pop() {
             match op {
                 TxUndoOp::RemoveCreatedFile(path) => {
-                    let _ = safe_remove_file(&self.target_dir, &path);
+                    if let Err(e) = safe_remove_file(&self.target_dir, &path) {
+                        report
+                            .failures
+                            .push(format!("Failed removing created file {:?}: {}", path, e));
+                    }
                 }
                 TxUndoOp::RemoveExternalFile(path) => {
-                    if fs::symlink_metadata(&path).is_ok() && !is_reparse_point(&path) {
-                        let _ = fs::remove_file(&path);
+                    if fs::symlink_metadata(&path).is_ok() {
+                        if is_reparse_point(&path) {
+                            report.failures.push(format!(
+                                "SECURITY: Refused deleting reparse point external file {:?}.",
+                                path
+                            ));
+                        } else if let Err(e) = fs::remove_file(&path) {
+                            report
+                                .failures
+                                .push(format!("Failed removing external file {:?}: {}", path, e));
+                        }
                     }
                 }
                 TxUndoOp::RemoveCreatedDir(dir) => {
-                    let _ = safe_remove_empty_dir(&self.target_dir, &dir);
+                    if fs::symlink_metadata(&dir).is_ok() {
+                        if let Err(e) = safe_remove_empty_dir(&self.target_dir, &dir) {
+                            if dir.exists() {
+                                report.failures.push(format!(
+                                    "Failed removing created directory {:?}: {}",
+                                    dir, e
+                                ));
+                            }
+                        }
+                    }
                 }
                 TxUndoOp::RestoreBackedUpFile {
                     original_path,
                     backup_path,
                     contained_in_target_dir,
                 } => {
-                    if !backup_path.exists() {
+                    if fs::symlink_metadata(&backup_path).is_err() {
                         continue;
                     }
                     if contained_in_target_dir {
-                        if verify_path_contained_no_reparse(&self.target_dir, &original_path)
-                            .is_ok()
-                        {
+                        let backup_root = if backup_path.starts_with(&self.target_dir) {
+                            &self.target_dir
+                        } else {
+                            &self.fallback_backup_dir
+                        };
+                        let res = (|| -> Result<(), String> {
+                            verify_path_contained_no_reparse(&self.target_dir, &original_path)?;
                             if let Some(parent) = original_path.parent() {
                                 if parent != self.target_dir {
-                                    let _ = safe_create_dir_all(&self.target_dir, parent);
+                                    safe_create_dir_all(&self.target_dir, parent)?;
                                 }
                             }
-                            if let (Ok(mut src), Ok(mut dst)) = (
-                                File::open(&backup_path),
-                                safe_create_file(&self.target_dir, &original_path),
-                            ) {
-                                if io::copy(&mut src, &mut dst).is_ok() {
-                                    let _ = dst.sync_all();
-                                }
-                            }
+                            let mut src = safe_open_read(backup_root, &backup_path)?;
+                            let mut dst = safe_create_file(&self.target_dir, &original_path)?;
+                            io::copy(&mut src, &mut dst).map_err(|e| {
+                                format!(
+                                    "Failed copying backup {:?} -> {:?}: {}",
+                                    backup_path, original_path, e
+                                )
+                            })?;
+                            dst.sync_all().map_err(|e| {
+                                format!("Failed flushing restored file {:?}: {}", original_path, e)
+                            })?;
+                            drop(src);
+                            let _ = safe_remove_file(backup_root, &backup_path)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            report.failures.push(e);
                         }
-                    } else if !is_reparse_point(&original_path)
-                        && !original_path
+                    } else if is_reparse_point(&original_path)
+                        || original_path
                             .parent()
                             .map(is_reparse_point)
                             .unwrap_or(false)
                     {
-                        if let Ok(bytes) = fs::read(&backup_path) {
-                            let _ = atomic_write_file(&original_path, &bytes);
+                        report.failures.push(format!(
+                            "SECURITY: Refusing external restore through reparse point {:?}.",
+                            original_path
+                        ));
+                    } else {
+                        let res = (|| -> Result<(), String> {
+                            use std::io::Read;
+                            let mut src = safe_open_read(&self.fallback_backup_dir, &backup_path)?;
+                            let mut bytes = Vec::new();
+                            src.read_to_end(&mut bytes).map_err(|e| {
+                                format!("Failed reading external backup {:?}: {}", backup_path, e)
+                            })?;
+                            drop(src);
+                            atomic_write_file(&original_path, &bytes)?;
+                            let _ = safe_remove_file(&self.fallback_backup_dir, &backup_path)?;
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            report.failures.push(e);
                         }
                     }
-                    let _ = fs::remove_file(&backup_path);
                 }
                 TxUndoOp::RestoreHookRegistry(entry) => {
-                    restore_hook_registry_entry(&entry);
+                    if let Err(e) = restore_hook_registry_entry(&entry) {
+                        report.failures.push(e);
+                    }
                 }
                 TxUndoOp::RemoveCertificate(cert) => {
                     if cert.added_by_tci {
-                        let _ = remove_certificate_by_thumbprint(
+                        if let Err(e) = remove_certificate_by_thumbprint(
                             &cert.sha256_thumbprint,
                             &cert.store,
                             &cert.scope,
-                        );
+                        ) {
+                            report.failures.push(format!(
+                                "Failed removing enrolled certificate {}: {}",
+                                cert.sha256_thumbprint, e
+                            ));
+                        }
                     }
                 }
                 TxUndoOp::RestoreMainRegistry { snapshot } => {
-                    let _ = restore_and_remove_registry_entries(
+                    if let Err(e) = restore_and_remove_registry_entries(
                         &self.app_id,
                         &self.app_name,
                         Some(&self.install_scope),
@@ -390,31 +495,51 @@ impl InstallTransaction {
                         &self.file_associations,
                         Some(&self.target_dir.to_string_lossy()),
                         Some(&snapshot),
-                    );
+                    ) {
+                        report
+                            .failures
+                            .push(format!("Failed restoring registry snapshot: {}", e));
+                    }
                 }
                 TxUndoOp::RollbackExtraction(staged) => {
-                    staged.rollback();
+                    let sub = staged.rollback();
+                    report.failures.extend(sub.failures);
                 }
             }
         }
 
-        let _ = fs::remove_dir_all(&self.tx_backup_dir);
-        let _ = fs::remove_dir_all(&self.fallback_backup_dir);
-        if !self.dir_existed_before {
+        if let Err(e) = safe_remove_dir_tree(&self.target_dir, &self.tx_backup_dir) {
+            report.failures.push(format!(
+                "Failed removing transaction backup dir {:?}: {}",
+                self.tx_backup_dir, e
+            ));
+        }
+        if let Err(e) = safe_remove_dir_tree(&self.fallback_backup_dir, &self.fallback_backup_dir) {
+            report.failures.push(format!(
+                "Failed removing fallback backup dir {:?}: {}",
+                self.fallback_backup_dir, e
+            ));
+        }
+        if !self.dir_existed_before
+            && self.target_dir.exists()
+            && !is_reparse_point(&self.target_dir)
+        {
             let _ = fs::remove_dir(&self.target_dir);
         }
+
+        report
     }
 }
 
 impl Drop for InstallTransaction {
     fn drop(&mut self) {
         if !self.committed {
-            self.rollback_inner();
+            let _ = self.rollback_inner();
         }
     }
 }
 
-pub fn restore_hook_registry_entry(entry: &HookRegistryUndoEntry) {
+pub fn restore_hook_registry_entry(entry: &HookRegistryUndoEntry) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::borrow::Cow;
@@ -429,13 +554,22 @@ pub fn restore_hook_registry_entry(entry: &HookRegistryUndoEntry) {
 
         match &entry.previous_value {
             RegistryValueBackup::ExistingRaw { reg_type, bytes } => {
-                if let Ok((sub, _)) = root.create_subkey(&entry.subkey) {
-                    let rv = RegValue {
-                        bytes: Cow::Borrowed(bytes.as_slice()),
-                        vtype: reg_type.clone(),
-                    };
-                    let _ = sub.set_raw_value(&entry.value_name, &rv);
-                }
+                let (sub, _) = root.create_subkey(&entry.subkey).map_err(|e| {
+                    format!(
+                        "Failed restoring registry key '{}': {}",
+                        entry.subkey, e
+                    )
+                })?;
+                let rv = RegValue {
+                    bytes: Cow::Borrowed(bytes.as_slice()),
+                    vtype: reg_type.clone(),
+                };
+                sub.set_raw_value(&entry.value_name, &rv).map_err(|e| {
+                    format!(
+                        "Failed restoring registry value '{}\\{}': {}",
+                        entry.subkey, entry.value_name, e
+                    )
+                })?;
             }
             RegistryValueBackup::NotPresent => {
                 if let Ok(sub) = root.open_subkey_with_flags(&entry.subkey, KEY_READ | KEY_WRITE) {
@@ -446,9 +580,11 @@ pub fn restore_hook_registry_entry(entry: &HookRegistryUndoEntry) {
                 }
             }
         }
+        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = entry;
+        Ok(())
     }
 }

@@ -30,7 +30,7 @@ function detectInstalledTemplate(targetDir: string, tciTemplate?: unknown): stri
     try {
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
       const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-      if (deps.three) return 'futuristic-3d';
+      if (deps.three) return 'nebula-3d';
       if (deps.react) return 'react';
       if (deps.svelte) return 'svelte';
       if (deps.vue) return 'vue';

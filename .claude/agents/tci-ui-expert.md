@@ -1,6 +1,6 @@
 ---
 name: tci-ui-expert
-description: UI & UX quality engineer for tauri-custom-installer templates (react, futuristic-3d, svelte, vue, vanilla) and @tauri-custom-installer/client. Use when scanning for UI bugs, WebGL issues, strict CSP compatibility, state sync errors, or missing install/uninstall steps.
+description: UI & UX quality engineer for tauri-custom-installer templates (react, nebula-3d, svelte, vue, vanilla) and @tauri-custom-installer/client. Use when scanning for UI bugs, WebGL issues, strict CSP compatibility, state sync errors, or missing install/uninstall steps.
 tools: Read, Edit, Grep, Glob, Bash
 ---
 

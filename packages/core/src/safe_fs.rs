@@ -360,6 +360,58 @@ pub fn safe_remove_empty_dir(root: &Path, target: &Path) -> Result<bool, String>
     }
 }
 
+/// Recursively deletes `dir` and its contents without ever traversing symlinks or NTFS
+/// junctions, deleting every regular file and subdirectory through handle-verified primitives.
+pub fn safe_remove_dir_tree(root: &Path, dir: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    if is_reparse_point(dir) {
+        return Err(format!(
+            "SECURITY: Refusing to delete reparse point directory {:?}.",
+            dir
+        ));
+    }
+    if dir != root {
+        verify_path_contained_no_reparse(root, dir)?;
+    }
+
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed reading directory {:?} for cleanup: {}", dir, e))?;
+    for entry_res in entries {
+        let entry =
+            entry_res.map_err(|e| format!("Failed iterating directory {:?}: {}", dir, e))?;
+        let entry_path = entry.path();
+        if is_reparse_point(&entry_path) {
+            return Err(format!(
+                "SECURITY: Refusing to clean up reparse point {:?}.",
+                entry_path
+            ));
+        }
+        let meta = fs::symlink_metadata(&entry_path)
+            .map_err(|e| format!("Failed inspecting {:?}: {}", entry_path, e))?;
+        if meta.is_dir() {
+            safe_remove_dir_tree(root, &entry_path)?;
+        } else {
+            let _ = safe_remove_file(root, &entry_path)?;
+        }
+    }
+
+    if dir == root {
+        if is_reparse_point(dir) {
+            return Err(format!(
+                "SECURITY: Refusing to delete reparse point directory {:?}.",
+                dir
+            ));
+        }
+        fs::remove_dir(dir)
+            .map_err(|e| format!("Failed removing root directory {:?}: {}", dir, e))?;
+    } else {
+        let _ = safe_remove_empty_dir(root, dir)?;
+    }
+    Ok(())
+}
+
 /// Atomically writes `bytes` to `path` via a sibling temporary file, `sync_all`, and atomic replace.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path

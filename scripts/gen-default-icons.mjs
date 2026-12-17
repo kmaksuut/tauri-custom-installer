@@ -9,7 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const targets = [
   path.join(root, 'packages', 'runtime', 'icons'),
   path.join(root, 'templates', 'react', 'src-tauri', 'icons'),
-  path.join(root, 'templates', 'futuristic-3d', 'src-tauri', 'icons'),
+  path.join(root, 'templates', 'nebula-3d', 'src-tauri', 'icons'),
   path.join(root, 'templates', 'svelte', 'src-tauri', 'icons'),
   path.join(root, 'templates', 'vue', 'src-tauri', 'icons'),
   path.join(root, 'templates', 'vanilla', 'src-tauri', 'icons'),
