@@ -295,7 +295,16 @@ function syncInstallerMetadataAndSdk(cwd, targetDir, appConfig, syncIcons = true
                     cargoStr += '\n[workspace]\n';
                 }
             }
-            cargoStr = cargoStr.replace(/features\s*=\s*\[\s*"wry"\s*\]/, 'features = ["wry", "custom-protocol"]');
+            cargoStr = cargoStr.replace(/features\s*=\s*\[\s*"wry"\s*,\s*"custom-protocol"\s*\]/g, 'features = ["wry"]');
+            if (!/^\[features\]/m.test(cargoStr)) {
+                const featureBlock = '\n[features]\ndefault = ["custom-protocol"]\ncustom-protocol = ["tauri/custom-protocol"]\n';
+                if (/^\[workspace\]/m.test(cargoStr)) {
+                    cargoStr = cargoStr.replace(/\s*\[workspace\]/m, `${featureBlock}\n[workspace]`);
+                }
+                else {
+                    cargoStr = `${cargoStr.trimEnd()}\n${featureBlock}`;
+                }
+            }
             node_fs_1.default.writeFileSync(installerCargoPath, cargoStr);
         }
         catch {
