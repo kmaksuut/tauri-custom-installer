@@ -155,7 +155,7 @@ export const ElectricBorder: FC<ElectricBorderProps> = ({
 
       const w = dims.w;
       const h = dims.h;
-      const pad = 4;
+      const pad = 6;
       const bw = Math.max(40, w - pad * 2);
       const bh = Math.max(40, h - pad * 2);
       const r = Math.min(rad, bw / 2, bh / 2);
@@ -174,11 +174,12 @@ export const ElectricBorder: FC<ElectricBorderProps> = ({
           const n1 = Math.sin(frac * 44 + time * 5.2 + phaseOffset);
           const n2 = Math.cos(frac * 92 - time * 7.8 + phaseOffset * 1.7) * 0.55;
           const n3 = Math.sin(frac * 156 + time * 11.4 - phaseOffset * 0.8) * 0.3;
-          // Traveling energy pulse around the border
+          // Traveling energy pulse around the border, clamped cleanly inside pad margin
           const pulsePos = (time * 0.22 + phaseOffset * 0.15) % 1;
           const arcDist = Math.min(Math.abs(frac - pulsePos), 1 - Math.abs(frac - pulsePos));
-          const boost = Math.exp(-Math.pow(arcDist * 10, 2)) * 1.65 + 0.55;
-          const offset = (n1 + n2 + n3) * jitterScale * amp * boost;
+          const boost = Math.exp(-Math.pow(arcDist * 10, 2)) * 1.25 + 0.45;
+          const rawOffset = (n1 + n2 + n3) * jitterScale * amp * boost;
+          const offset = Math.max(-2.2, Math.min(2.2, rawOffset));
 
           const px = pad + pt.x + pt.nx * offset;
           const py = pad + pt.y + pt.ny * offset;
@@ -193,34 +194,34 @@ export const ElectricBorder: FC<ElectricBorderProps> = ({
       grad.addColorStop(0.5, col2);
       grad.addColorStop(1, col1);
 
-      // Outer atmospheric bloom arc
+      // Outer atmospheric arc (kept crisp inside transparent margin, zero drop-shadow smear)
       ctx.save();
-      buildElectricPath(0, reducedMotion ? 0 : 2.1);
+      buildElectricPath(0, reducedMotion ? 0 : 1.2);
       ctx.strokeStyle = grad;
-      ctx.lineWidth = 2.4;
+      ctx.lineWidth = 2.0;
       ctx.shadowColor = col1;
-      ctx.shadowBlur = 14;
-      ctx.globalAlpha = 0.45;
+      ctx.shadowBlur = 3.5;
+      ctx.globalAlpha = 0.55;
       ctx.stroke();
 
       // Secondary counter-phase filament
       if (!reducedMotion) {
-        buildElectricPath(2.4, 1.55);
+        buildElectricPath(2.4, 0.85);
         ctx.strokeStyle = col2;
-        ctx.lineWidth = 1.4;
+        ctx.lineWidth = 1.25;
         ctx.shadowColor = col2;
-        ctx.shadowBlur = 10;
-        ctx.globalAlpha = 0.7;
+        ctx.shadowBlur = 2.0;
+        ctx.globalAlpha = 0.75;
         ctx.stroke();
       }
 
       // Crisp white-hot core line
-      buildElectricPath(0.6, reducedMotion ? 0 : 0.85);
+      buildElectricPath(0.6, reducedMotion ? 0 : 0.45);
       ctx.strokeStyle = '#ecfeff';
-      ctx.lineWidth = 1.05;
+      ctx.lineWidth = 1.0;
       ctx.shadowColor = col1;
-      ctx.shadowBlur = 6;
-      ctx.globalAlpha = 0.85;
+      ctx.shadowBlur = 1.0;
+      ctx.globalAlpha = 0.9;
       ctx.stroke();
       ctx.restore();
 
@@ -237,8 +238,8 @@ export const ElectricBorder: FC<ElectricBorderProps> = ({
   }, []);
 
   return (
-    <div ref={containerRef} className={`relative ${className}`}>
-      {/* Inner clipped dark shell */}
+    <div ref={containerRef} className={`relative bg-transparent p-[6px] ${className}`}>
+      {/* Inner clipped dark shell aligned flush with pad=6 electric border (zero corner overhang) */}
       <div
         className="relative w-full h-full overflow-hidden bg-[#060911] flex flex-col"
         style={{ borderRadius: `${radius}px` }}

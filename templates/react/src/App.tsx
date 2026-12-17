@@ -86,7 +86,7 @@ export function App() {
       secondaryColor={borderTheme.secondary}
       speed={borderTheme.speed}
       intensity={borderTheme.intensity}
-      className="w-screen h-screen max-w-[680px] max-h-[450px] shadow-2xl font-sans text-slate-100"
+      className="w-screen h-screen max-w-[680px] max-h-[450px] bg-transparent font-sans text-slate-100"
     >
       <ClickSpark color={borderTheme.color}>
         <AuroraBackground accent={borderTheme.accent} />

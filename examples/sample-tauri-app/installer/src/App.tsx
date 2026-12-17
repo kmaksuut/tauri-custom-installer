@@ -55,7 +55,7 @@ export function App() {
   const resolvedPublisher = manifest?.publisher || PUBLISHER;
 
   return (
-    <div className="w-screen h-screen max-w-[680px] max-h-[450px] bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl flex flex-col overflow-hidden relative font-sans text-slate-100">
+    <div className="w-screen h-screen max-w-[680px] max-h-[450px] bg-slate-900 border border-slate-800 rounded-2xl flex flex-col overflow-hidden relative font-sans text-slate-100">
       {/* Decorative gradient glow */}
       <div className="absolute -top-24 -left-24 w-72 h-72 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
       <div className="absolute -bottom-24 -right-24 w-72 h-72 bg-teal-500/10 rounded-full blur-3xl pointer-events-none" />

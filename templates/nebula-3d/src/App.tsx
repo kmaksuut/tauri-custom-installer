@@ -91,7 +91,7 @@ export function App() {
               : 'READY';
 
   return (
-    <div className="relative w-screen h-screen max-w-[680px] max-h-[450px] bg-[#040711] border border-cyan-400/25 rounded-2xl overflow-hidden shadow-[0_0_50px_rgba(6,182,212,0.16)] flex flex-col font-sans select-none text-slate-100">
+    <div className="relative w-screen h-screen max-w-[680px] max-h-[450px] bg-[#040711] border border-cyan-400/25 rounded-2xl overflow-hidden flex flex-col font-sans select-none text-slate-100">
       {/* Real-time Shader & Crystal WebGL Scene */}
       <ThreeCanvas
         stage={activeStage}
