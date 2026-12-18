@@ -126,10 +126,46 @@ fn harden_windows_process() {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::System::LibraryLoader::{
-            SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
         };
+        let empty_wide = [0u16; 1];
         unsafe {
             let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+            let _ = SetDllDirectoryW(empty_wide.as_ptr());
+        }
+    }
+}
+
+/// When running elevated, isolate WebView2's `UserDataFolder` inside an admin-only
+/// restricted-DACL directory under `%ProgramData%\tci-webview2` so unprivileged users
+/// cannot tamper with WebView2 user-data or extension state in `%LOCALAPPDATA%`.
+fn harden_elevated_webview2_profile() {
+    #[cfg(target_os = "windows")]
+    {
+        if !commands::is_process_elevated() {
+            return;
+        }
+        let base_root = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("Temp")))
+            .unwrap_or_else(std::env::temp_dir);
+        let container = base_root.join("tci-webview2");
+        if !container.exists() {
+            if safe_fs::create_restricted_directory(&container, true).is_err() {
+                return;
+            }
+        } else if safe_fs::is_reparse_point(&container) {
+            return;
+        }
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let session_dir = container.join(format!("wv2-{}-{}", std::process::id(), nonce));
+        if safe_fs::create_restricted_directory(&session_dir, true).is_ok() {
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &session_dir);
+            safe_fs::schedule_delete_on_reboot(&session_dir);
         }
     }
 }
@@ -196,6 +232,20 @@ pub fn check_worker_or_silent_mode(
         let id = &args[3];
         let name = &args[4];
         run_worker_cleanup(target_dir, id, name);
+        std::process::exit(EXIT_SUCCESS);
+    }
+
+    // 1b. Medium-integrity folder picker worker mode (used when parent GUI is elevated)
+    if args.len() >= 3 && args[1] == "--pick-folder-pipe" {
+        let pipe_name = &args[2];
+        if pipe_name.starts_with(r"\\.\pipe\tci-picker-") {
+            let initial = args.get(3).filter(|s| !s.is_empty()).map(String::as_str);
+            let picked = shortcuts::pick_folder_dialog(initial).ok().flatten().unwrap_or_default();
+            if let Ok(mut pipe) = OpenOptions::new().write(true).open(pipe_name) {
+                let _ = pipe.write_all(picked.as_bytes());
+                let _ = pipe.flush();
+            }
+        }
         std::process::exit(EXIT_SUCCESS);
     }
 
@@ -413,12 +463,14 @@ fn percent_decode_path(input: &str) -> String {
 /// Registers all custom installer IPC commands, CLI/silent mode handlers,
 /// and appended `ui.zip` protocol handlers directly onto a `tauri::Builder`.
 pub fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    harden_windows_process();
     let manifest = get_authoritative_manifest().unwrap_or_default();
     check_worker_or_silent_mode(
         &manifest.app_name,
         &manifest.app_id,
         &manifest.executable_name,
     );
+    harden_elevated_webview2_profile();
 
     // Load appended UI zip archive if present in footer (`[runtime][ui.zip][payload][manifest][footer]`)
     let appended_ui_bytes: Option<Arc<Vec<u8>>> = std::env::current_exe()

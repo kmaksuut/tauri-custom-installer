@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
@@ -26,6 +27,7 @@ export interface BuildOptions {
   skipAppBuild?: boolean;
   arch?: string;
   sign?: boolean;
+  requireAuthenticode?: boolean;
   dryRun?: boolean;
   autoKeygen?: boolean;
   hybrid?: boolean;
@@ -700,17 +702,32 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     fs.copyFileSync(finalSetupPath, compatSetupPath);
   }
 
-  // Optional Code Signing
+  // Optional / Mandatory Code Signing
+  const hasAuthenticodeConfig = Boolean(
+    appConfig.signCommand || appConfig.certificateThumbprint || appConfig.signPfxPath
+  );
+  const mustAuthenticode =
+    isRelease &&
+    (Boolean(options.requireAuthenticode) ||
+      Boolean(appConfig.requireAuthenticode) ||
+      process.env.TCI_REQUIRE_AUTHENTICODE === '1');
+  if (mustAuthenticode && (options.sign === false || !hasAuthenticodeConfig)) {
+    throw new Error(
+      'Authenticode signing is required (--require-authenticode / sign.requireAuthenticode / TCI_REQUIRE_AUTHENTICODE=1), but no sign.command, sign.certificateThumbprint, or sign.pfxPath is configured.'
+    );
+  }
+
   let signStatus = 'Unsigned (no signCommand, PFX, or thumbprint configured)';
-  if (
-    options.sign !== false &&
-    (appConfig.signCommand || appConfig.certificateThumbprint || appConfig.signPfxPath)
-  ) {
+  if (options.sign !== false && hasAuthenticodeConfig) {
     signStatus = await signExecutableIfConfigured(cwd, finalSetupPath, appConfig);
     if (compatSetupPath !== finalSetupPath) {
       fs.copyFileSync(finalSetupPath, compatSetupPath);
     }
   }
+  const finalSetupSha256Hex = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(finalSetupPath))
+    .digest('hex');
 
   // Optional Updater Artifact (`latest.json`)
   if (appConfig.createUpdaterArtifacts) {
@@ -730,7 +747,7 @@ export async function runBuild(options: BuildOptions): Promise<void> {
       platforms: {
         [platformKey]: {
           ...(minisignSignature ? { signature: minisignSignature } : {}),
-          sha256: sfxResult.setupSha256Hex,
+          sha256: finalSetupSha256Hex,
           url: setupExeName,
         },
       },
@@ -786,7 +803,7 @@ export async function runBuild(options: BuildOptions): Promise<void> {
     `${pc.cyan('│')} ${pc.bold('Setup .exe Size:')}  ${(sfxResult.totalExeBytes / (1024 * 1024)).toFixed(2)} MB`
   );
   console.log(`${pc.cyan('│')} ${pc.bold('Code Signing:')}     ${signStatus}`);
-  console.log(`${pc.cyan('│')} ${pc.bold('SHA-256:')}          ${sfxResult.setupSha256Hex}`);
+  console.log(`${pc.cyan('│')} ${pc.bold('SHA-256:')}          ${finalSetupSha256Hex}`);
   console.log(pc.cyan(`└──────────────────────────────────────────────────────────────\n`));
 }
 
@@ -1006,70 +1023,68 @@ export async function resolveOrBuildRuntimeExecutable(
   );
 }
 
-async function signExecutableIfConfigured(
+export async function signExecutableIfConfigured(
   cwd: string,
   exePath: string,
   appConfig: AppConfig
 ): Promise<string> {
-  try {
-    if (appConfig.signCommand) {
-      const tokens = splitCommandLine(appConfig.signCommand);
-      if (tokens.length > 0) {
-        const hasPlaceholder = tokens.some((t) => t.includes('%1'));
-        const finalTokens = hasPlaceholder
-          ? tokens.map((t) => t.replace(/%1/g, exePath))
-          : [...tokens, exePath];
-        await runProcess(finalTokens[0], finalTokens.slice(1));
-        return 'Signed (custom signCommand)';
-      }
+  if (appConfig.signCommand) {
+    const tokens = splitCommandLine(appConfig.signCommand);
+    if (tokens.length > 0) {
+      const hasPlaceholder = tokens.some((t) => t.includes('%1'));
+      const finalTokens = hasPlaceholder
+        ? tokens.map((t) => t.replace(/%1/g, exePath))
+        : [...tokens, exePath];
+      await runProcess(finalTokens[0], finalTokens.slice(1));
+      return 'Signed (custom signCommand)';
     }
-    const signTool = findSignToolExecutable() || 'signtool';
-    if (appConfig.signPfxPath) {
-      const resolvedPfx = path.resolve(cwd, appConfig.signPfxPath);
-      if (!fs.existsSync(resolvedPfx)) {
-        return `Signing failed (PFX file not found: ${resolvedPfx})`;
-      }
-      const args = ['sign', '/f', resolvedPfx];
-      if (appConfig.signPasswordEnv) {
-        const password = process.env[appConfig.signPasswordEnv];
-        if (!password) {
-          return 'Signing failed (Configured PFX password environment variable is not set)';
-        }
-        console.warn(
-          pc.yellow(
-            '  ⚠ Security Notice: Passing PFX password via signtool `/p` exposes it transiently in local process argv. Prefer `sign.certificateThumbprint` (Windows Certificate Store) or `sign.command` (HSM/KMS/Trusted Signing) in shared CI environments.'
-          )
+  }
+  const signTool = findSignToolExecutable() || 'signtool';
+  if (appConfig.signPfxPath) {
+    const resolvedPfx = path.resolve(cwd, appConfig.signPfxPath);
+    if (!fs.existsSync(resolvedPfx)) {
+      throw new Error(`Authenticode signing failed: PFX file not found: ${resolvedPfx}`);
+    }
+    const args = ['sign', '/f', resolvedPfx];
+    if (appConfig.signPasswordEnv) {
+      const password = process.env[appConfig.signPasswordEnv];
+      if (!password) {
+        throw new Error(
+          `Authenticode signing failed: PFX password environment variable '${appConfig.signPasswordEnv}' is not set.`
         );
-        args.push('/p', password);
       }
-      args.push(
-        '/fd',
-        'SHA256',
-        ...(appConfig.timestampUrl
-          ? ['/tr', appConfig.timestampUrl, '/td', 'SHA256']
-          : []),
-        exePath
+      console.warn(
+        pc.yellow(
+          '  ⚠ Security Notice: Passing PFX password via signtool `/p` exposes it transiently in local process argv. Prefer `sign.certificateThumbprint` (Windows Certificate Store) or `sign.command` (HSM/KMS/Trusted Signing) in shared CI environments.'
+        )
       );
-      await runProcess(signTool, args);
-      return `Signed (PFX ${path.basename(resolvedPfx)})`;
+      args.push('/p', password);
     }
-    if (appConfig.certificateThumbprint) {
-      const args = [
-        'sign',
-        '/sha1',
-        appConfig.certificateThumbprint,
-        '/fd',
-        'SHA256',
-        ...(appConfig.timestampUrl
-          ? ['/tr', appConfig.timestampUrl, '/td', 'SHA256']
-          : []),
-        exePath,
-      ];
-      await runProcess(signTool, args);
-      return `Signed (thumbprint ${appConfig.certificateThumbprint.slice(0, 8)}...)`;
-    }
-  } catch (err: unknown) {
-    return `Signing failed (${err instanceof Error ? err.message : String(err)})`;
+    args.push(
+      '/fd',
+      'SHA256',
+      ...(appConfig.timestampUrl
+        ? ['/tr', appConfig.timestampUrl, '/td', 'SHA256']
+        : []),
+      exePath
+    );
+    await runProcess(signTool, args);
+    return `Signed (PFX ${path.basename(resolvedPfx)})`;
+  }
+  if (appConfig.certificateThumbprint) {
+    const args = [
+      'sign',
+      '/sha1',
+      appConfig.certificateThumbprint,
+      '/fd',
+      'SHA256',
+      ...(appConfig.timestampUrl
+        ? ['/tr', appConfig.timestampUrl, '/td', 'SHA256']
+        : []),
+      exePath,
+    ];
+    await runProcess(signTool, args);
+    return `Signed (thumbprint ${appConfig.certificateThumbprint.slice(0, 8)}...)`;
   }
   return 'Unsigned';
 }

@@ -13,7 +13,8 @@ use crate::footer::{
 use crate::models::{AppManifest, InstallManifest, InstallProgress, InstalledFileEntry};
 use crate::safe_fs::{
     atomic_write_file, is_reparse_point, safe_create_dir_all, safe_create_file, safe_open_read,
-    safe_remove_dir_tree, safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
+    safe_remove_dir_self, safe_remove_dir_tree, safe_remove_empty_dir, safe_remove_file,
+    verify_path_contained_no_reparse,
 };
 
 static EMBEDDED_PAYLOAD: OnceLock<&'static [u8]> = OnceLock::new();
@@ -192,7 +193,7 @@ impl StagedExtraction {
         }
         if !self.dir_existed_before && self.target_dir.exists() && !is_reparse_point(&self.target_dir)
         {
-            let _ = fs::remove_dir(&self.target_dir);
+            let _ = safe_remove_dir_self(&self.target_dir);
         }
 
         report
@@ -219,7 +220,7 @@ pub fn set_embedded_manifest(json: &'static str) {
 
 /// Resolves the authoritative `AppManifest` from:
 /// 1. Appended verified SFX footer in the current executable
-/// 2. `.tci\manifest.json` beside `uninstall.exe` (ONLY when running in uninstall mode)
+/// 2. `.tci\manifest.json` beside `uninstall.exe` (ONLY when unpinned / dev mode and running in uninstall mode)
 /// 3. Embedded manifest registered via `set_embedded_manifest`
 /// 4. (`debug_assertions` only) `TCI_MANIFEST_PATH` or cwd `tci.manifest.json` / `installer.config.json`
 pub fn get_authoritative_manifest() -> Option<AppManifest> {
@@ -227,7 +228,7 @@ pub fn get_authoritative_manifest() -> Option<AppManifest> {
         if let Some(m) = read_appended_manifest(&exe_path) {
             return Some(m);
         }
-        if crate::commands::detect_uninstall_mode() {
+        if !crate::footer::require_pinned_v3() && crate::commands::detect_uninstall_mode() {
             if let Some(parent) = exe_path.parent() {
                 let tci_manifest = parent.join(".tci").join("manifest.json");
                 if verify_path_contained_no_reparse(parent, &tci_manifest).is_ok() {
@@ -346,6 +347,8 @@ pub fn sanitize_archive_entry_path(raw: &str) -> Option<PathBuf> {
                 if matches!(
                     stem.as_str(),
                     "CON"
+                        | "CONIN$"
+                        | "CONOUT$"
                         | "PRN"
                         | "AUX"
                         | "NUL"
@@ -552,6 +555,7 @@ where
     let start_time = Instant::now();
     let mut last_emit = Instant::now();
     let mut seen_files_lower: HashSet<String> = HashSet::new();
+    let mut seen_dirs_lower: HashSet<String> = HashSet::new();
 
     let entries = archive
         .entries()
@@ -589,11 +593,26 @@ where
         let out_path = target_dir.join(&rel_path);
 
         if entry_type.is_dir() {
+            let dir_key = rel_str.trim_end_matches('/').to_ascii_lowercase();
+            if seen_files_lower.contains(&dir_key) {
+                return Err(format!(
+                    "SECURITY: Archive contains file/directory case collision '{}'.",
+                    rel_str
+                ));
+            }
+            seen_dirs_lower.insert(dir_key);
             ensure_dir_tracked(&out_path, target_dir, created_dirs, manifest_dirs)?;
             continue;
         }
 
-        if !seen_files_lower.insert(rel_str.to_ascii_lowercase()) {
+        let file_key = rel_str.to_ascii_lowercase();
+        if seen_dirs_lower.contains(&file_key) {
+            return Err(format!(
+                "SECURITY: Archive contains file/directory case collision '{}'.",
+                rel_str
+            ));
+        }
+        if !seen_files_lower.insert(file_key) {
             return Err(format!(
                 "SECURITY: Archive contains duplicate or case-colliding path '{}'.",
                 rel_str
@@ -601,6 +620,20 @@ where
         }
 
         if let Some(parent) = out_path.parent() {
+            if let Ok(rel_parent) = parent.strip_prefix(target_dir) {
+                let mut acc = PathBuf::new();
+                for comp in rel_parent.components() {
+                    acc.push(comp);
+                    let pk = acc.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                    if seen_files_lower.contains(&pk) {
+                        return Err(format!(
+                            "SECURITY: Archive contains file/directory case collision '{}'.",
+                            rel_str
+                        ));
+                    }
+                    seen_dirs_lower.insert(pk);
+                }
+            }
             ensure_dir_tracked(parent, target_dir, created_dirs, manifest_dirs)?;
         }
 
@@ -709,6 +742,7 @@ where
     let start_time = Instant::now();
     let mut last_emit = Instant::now();
     let mut seen_files_lower: HashSet<String> = HashSet::new();
+    let mut seen_dirs_lower: HashSet<String> = HashSet::new();
 
     for i in 0..total_files {
         if is_cancelled() {
@@ -736,9 +770,24 @@ where
         let out_path = target_dir.join(&rel_path);
 
         if file.is_dir() {
+            let dir_key = rel_str.trim_end_matches('/').to_ascii_lowercase();
+            if seen_files_lower.contains(&dir_key) {
+                return Err(format!(
+                    "SECURITY: Archive contains file/directory case collision '{}'.",
+                    rel_str
+                ));
+            }
+            seen_dirs_lower.insert(dir_key);
             ensure_dir_tracked(&out_path, target_dir, created_dirs, manifest_dirs)?;
         } else {
-            if !seen_files_lower.insert(rel_str.to_ascii_lowercase()) {
+            let file_key = rel_str.to_ascii_lowercase();
+            if seen_dirs_lower.contains(&file_key) {
+                return Err(format!(
+                    "SECURITY: Archive contains file/directory case collision '{}'.",
+                    rel_str
+                ));
+            }
+            if !seen_files_lower.insert(file_key) {
                 return Err(format!(
                     "SECURITY: Archive contains duplicate or case-colliding path '{}'.",
                     rel_str
@@ -748,6 +797,20 @@ where
             check_compression_ratio(entry_compressed_size, file.size())?;
 
             if let Some(parent) = out_path.parent() {
+                if let Ok(rel_parent) = parent.strip_prefix(target_dir) {
+                    let mut acc = PathBuf::new();
+                    for comp in rel_parent.components() {
+                        acc.push(comp);
+                        let pk = acc.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                        if seen_files_lower.contains(&pk) {
+                            return Err(format!(
+                                "SECURITY: Archive contains file/directory case collision '{}'.",
+                                rel_str
+                            ));
+                        }
+                        seen_dirs_lower.insert(pk);
+                    }
+                }
                 ensure_dir_tracked(parent, target_dir, created_dirs, manifest_dirs)?;
             }
 
@@ -812,6 +875,13 @@ where
                         percent: percent.min(99.0),
                     });
                 }
+            }
+
+            if file_size != file.size() {
+                return Err(format!(
+                    "SECURITY: ZIP entry '{}' decompressed byte count ({}) does not match Central Directory header ({}).",
+                    rel_str, file_size, file.size()
+                ));
             }
 
             manifest_files.push(InstalledFileEntry {

@@ -90,11 +90,11 @@ jobs:
 
 This monorepo ships SHA-pinned, job-scoped workflows:
 
-- **`.github/workflows/ci.yml`**: Runs `cargo test --package tauri-custom-installer-core` (including `security_audit_tests.rs`), `cargo check --package tci-runtime`, `cargo clippy --all-targets -- -D warnings`, `cargo audit` (via `taiki-e/install-action` + `.cargo/audit.toml`), `bun audit --audit-level=moderate`, Client SDK & CLI unit/E2E tests, `npm run orchestrate:audit`, subpackage `npm pack --dry-run` cleanliness checks, and production builds of all 5 templates.
+- **`.github/workflows/ci.yml`**: Runs `cargo test --package tauri-custom-installer-core` (including `security_audit_tests.rs`), `cargo check --package tci-runtime`, `cargo clippy --all-targets -- -D warnings`, `cargo audit` (via `taiki-e/install-action` + `.cargo/audit.toml`), `cargo deny check advisories sources` (`deny.toml`), `bun audit --audit-level=moderate`, Client SDK & CLI unit/E2E tests, `npm run orchestrate:audit`, subpackage `npm pack --dry-run` cleanliness checks, and production builds of all 5 templates.
 - **`.github/workflows/release.yml`**: Triggered on `v*` tag pushes or manual `workflow_dispatch`, automating:
   1. Strict `vX.Y.Z` tag vs `package.json` / `Cargo.toml` / `packages/runtime/tauri.conf.json` version parity checks.
-  2. Full Rust, Client SDK (`--frozen-lockfile`), CLI, and Orchestrator security verification.
-  3. Building `tci-runtime-x64.exe` when `vars.TCI_TRUSTED_PUBKEY_HEX` (and optional `TCI_TRUSTED_PQ_PUBKEY_SHA256` / `TCI_REQUIRE_HYBRID`) is set, `.tgz` tarballs, `SHA256SUMS.txt`, SLSA build provenance (`actions/attest-build-provenance`), and publishing the GitHub Release.
+  2. Full Rust, `cargo clippy`, `cargo audit`, Client SDK (`--frozen-lockfile`), CLI, and Orchestrator security verification.
+  3. Building (and optionally Authenticode-signing + `signtool verify /pa` verifying via `secrets.AUTHENTICODE_PFX_BASE64`) `tci-runtime-x64.exe` when `vars.TCI_TRUSTED_PUBKEY_HEX` (and optional `TCI_TRUSTED_PQ_PUBKEY_SHA256` / `TCI_REQUIRE_HYBRID`) is set, `.tgz` tarballs, `SHA256SUMS.txt`, SLSA build provenance (`actions/attest-build-provenance`), and publishing the GitHub Release.
   4. Publishing **`@tauri-custom-installer/client`** and **`@tauri-custom-installer/cli`** to `npmjs.com` exclusively via **npm Trusted Publishing (GitHub Actions OIDC, `id-token: write`, `--provenance`)** — zero long-lived `NPM_TOKEN` secrets.
 
 ### Dry-Run Before Tagging

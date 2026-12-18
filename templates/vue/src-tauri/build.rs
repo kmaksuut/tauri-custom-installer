@@ -22,6 +22,11 @@ fn main() {
         let _ = fs::write(&payload_zip, empty_zip);
     }
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+    }
     println!("cargo:rerun-if-changed=payload/app_payload.zip");
     tauri_build::build()
 }

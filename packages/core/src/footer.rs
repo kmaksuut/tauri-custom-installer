@@ -318,7 +318,8 @@ impl TciFooter {
     }
 }
 
-/// Symmetric SHA-256 CTR-mode stream cipher used to armor V2 `ui.zip` and `manifest.json` sections.
+/// Symmetric SHA-256 CTR-mode obfuscation/armoring used for V2 `ui.zip` and `manifest.json` sections.
+/// Note: Because the keystream is derived from public footer/section metadata, this provides obfuscation/armoring only, NOT confidentiality encryption.
 /// Keystream block `counter` is `SHA256("TCI_ARMOR_V2" || payload_sha256 || ui_sha256 || le_u64(runtime_size) || section_tag || le_u64(counter))`.
 pub fn transform_armor_bytes(
     data: &mut [u8],
@@ -343,7 +344,7 @@ pub fn transform_armor_bytes(
     }
 }
 
-/// Symmetric SHA-256 CTR-mode stream cipher for V3/V4 armored sections.
+/// Symmetric SHA-256 CTR-mode obfuscation/armoring for V3/V4 sections (not confidentiality encryption).
 /// Keyed on `manifest_sha256` + `ui_sha256` + `runtime_size` so stripped uninstallers do not need re-armoring.
 pub fn transform_armor_v3_bytes(
     data: &mut [u8],
@@ -745,8 +746,110 @@ pub fn validate_footer_bounds(footer: &TciFooter, footer_start: u64) -> bool {
     }
 }
 
-/// Computes streaming SHA-256 of the runtime stub `[0..runtime_size]` in `exe_path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeAuthenticodeLayout {
+    pub checksum_offset: u64,
+    pub security_dir_offset: u64,
+    pub cert_table_offset: u32,
+    pub cert_table_size: u32,
+}
+
+/// Parses PE OptionalHeader `CheckSum` and `IMAGE_DIRECTORY_ENTRY_SECURITY` offsets within `runtime_size`.
+/// Returns `None` for non-PE synthetic buffers.
+pub fn parse_pe_authenticode_layout(header: &[u8], runtime_size: u64) -> Option<PeAuthenticodeLayout> {
+    if header.len() < 64 || &header[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes(header.get(60..64)?.try_into().ok()?) as u64;
+    let pe_sig_end = e_lfanew.checked_add(4)?;
+    if pe_sig_end as usize > header.len() {
+        return None;
+    }
+    let pe_start = e_lfanew as usize;
+    if header.get(pe_start..pe_start + 4)? != b"PE\0\0" {
+        return None;
+    }
+
+    let coff_start = pe_start.checked_add(4)?;
+    let size_of_optional_header =
+        u16::from_le_bytes(header.get(coff_start + 16..coff_start + 18)?.try_into().ok()?) as u64;
+    let opt_offset = (coff_start as u64).checked_add(20)?;
+    let opt_start = opt_offset as usize;
+    let magic = u16::from_le_bytes(header.get(opt_start..opt_start + 2)?.try_into().ok()?);
+
+    let (num_rva_rel, sec_dir_rel): (u64, u64) = match magic {
+        0x010B => (92, 128),  // PE32
+        0x020B => (108, 144), // PE32+
+        _ => return None,
+    };
+
+    if size_of_optional_header < sec_dir_rel + 8 {
+        return None;
+    }
+    let checksum_offset = opt_offset.checked_add(64)?;
+    let num_rva_offset = opt_offset.checked_add(num_rva_rel)?;
+    let security_dir_offset = opt_offset.checked_add(sec_dir_rel)?;
+    let sec_end = security_dir_offset.checked_add(8)?;
+    if sec_end > runtime_size || sec_end as usize > header.len() {
+        return None;
+    }
+
+    let num_rva = u32::from_le_bytes(
+        header
+            .get(num_rva_offset as usize..num_rva_offset as usize + 4)?
+            .try_into()
+            .ok()?,
+    );
+    if num_rva <= 4 {
+        return None;
+    }
+
+    let sec_idx = security_dir_offset as usize;
+    let cert_table_offset = u32::from_le_bytes(header.get(sec_idx..sec_idx + 4)?.try_into().ok()?);
+    let cert_table_size =
+        u32::from_le_bytes(header.get(sec_idx + 4..sec_idx + 8)?.try_into().ok()?);
+
+    Some(PeAuthenticodeLayout {
+        checksum_offset,
+        security_dir_offset,
+        cert_table_offset,
+        cert_table_size,
+    })
+}
+
+#[inline]
+fn zero_range_in_chunk(
+    chunk: &mut [u8],
+    chunk_start: u64,
+    range_start: u64,
+    range_len: u64,
+) {
+    let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
+    let range_end = range_start.saturating_add(range_len);
+    let ov_start = chunk_start.max(range_start);
+    let ov_end = chunk_end.min(range_end);
+    if ov_start < ov_end {
+        let lo = (ov_start - chunk_start) as usize;
+        let hi = (ov_end - chunk_start) as usize;
+        chunk[lo..hi].fill(0);
+    }
+}
+
+/// Computes streaming SHA-256 of the runtime stub `[0..runtime_size]` in `exe_path`,
+/// canonicalizing PE Authenticode fields (`CheckSum` and `DataDirectory[4]`) to zero
+/// so post-build Authenticode signing never invalidates `runtime_sha256`.
 pub fn compute_runtime_sha256(exe_path: &Path, runtime_size: u64) -> Result<[u8; 32], String> {
+    let header_len = runtime_size.min(4096) as usize;
+    let mut header_buf = vec![0u8; header_len];
+    {
+        let mut hdr_reader = SectionReader::open(exe_path, 0, header_len as u64)
+            .map_err(|e| format!("Failed opening runtime stub header for verification: {}", e))?;
+        hdr_reader
+            .read_exact(&mut header_buf)
+            .map_err(|e| format!("Failed reading runtime stub header for verification: {}", e))?;
+    }
+    let pe_layout = parse_pe_authenticode_layout(&header_buf, runtime_size);
+
     let mut reader = SectionReader::open(exe_path, 0, runtime_size)
         .map_err(|e| format!("Failed opening runtime stub for verification: {}", e))?;
     let mut hasher = Sha256::new();
@@ -759,6 +862,10 @@ pub fn compute_runtime_sha256(exe_path: &Path, runtime_size: u64) -> Result<[u8;
         if n == 0 {
             break;
         }
+        if let Some(layout) = pe_layout {
+            zero_range_in_chunk(&mut buf[..n], total, layout.checksum_offset, 4);
+            zero_range_in_chunk(&mut buf[..n], total, layout.security_dir_offset, 8);
+        }
         hasher.update(&buf[..n]);
         total += n as u64;
     }
@@ -766,6 +873,90 @@ pub fn compute_runtime_sha256(exe_path: &Path, runtime_size: u64) -> Result<[u8;
         return Err("CORRUPTED: Truncated runtime stub.".to_string());
     }
     Ok(hasher.finalize().into())
+}
+
+/// Validates that any trailing bytes after `footer_end` in a PE executable strictly match
+/// the PE `IMAGE_DIRECTORY_ENTRY_SECURITY` (`WIN_CERTIFICATE`) table with zero slack-space smuggling.
+pub fn verify_pe_trailer_integrity(
+    exe_path: &Path,
+    runtime_size: u64,
+    footer_end: u64,
+) -> Result<(), String> {
+    let mut file = File::open(exe_path)
+        .map_err(|e| format!("Failed opening SFX executable for trailer verification: {}", e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed reading SFX executable metadata: {}", e))?
+        .len();
+    if file_len < footer_end {
+        return Err("SECURITY: Truncated SFX executable.".to_string());
+    }
+
+    let header_len = runtime_size.min(4096) as usize;
+    let mut header_buf = vec![0u8; header_len];
+    file.read_exact(&mut header_buf)
+        .map_err(|e| format!("Failed reading runtime stub header for trailer verification: {}", e))?;
+
+    let Some(layout) = parse_pe_authenticode_layout(&header_buf, runtime_size) else {
+        return Ok(());
+    };
+
+    if file_len == footer_end {
+        if layout.cert_table_offset != 0 || layout.cert_table_size != 0 {
+            return Err("SECURITY: PE security directory points past EOF.".to_string());
+        }
+        return Ok(());
+    }
+
+    if layout.cert_table_offset == 0 || layout.cert_table_size < 8 {
+        return Err(
+            "SECURITY: Trailing bytes present after SFX footer without valid PE security directory."
+                .to_string(),
+        );
+    }
+
+    let cert_off = layout.cert_table_offset as u64;
+    let cert_size = layout.cert_table_size as u64;
+    if cert_off < footer_end || cert_off > footer_end.saturating_add(7) {
+        return Err(
+            "SECURITY: PE security directory offset does not align with SFX footer boundary."
+                .to_string(),
+        );
+    }
+
+    let pad_len = (cert_off - footer_end) as usize;
+    if pad_len > 0 {
+        file.seek(SeekFrom::Start(footer_end))
+            .map_err(|e| format!("Failed seeking SFX trailer padding: {}", e))?;
+        let mut pad = vec![0u8; pad_len];
+        file.read_exact(&mut pad)
+            .map_err(|e| format!("Failed reading SFX trailer padding: {}", e))?;
+        if pad.iter().any(|&b| b != 0) {
+            return Err(
+                "SECURITY: Non-zero padding bytes detected between SFX footer and Authenticode table."
+                    .to_string(),
+            );
+        }
+    }
+
+    if cert_off.checked_add(cert_size) != Some(file_len) {
+        return Err(
+            "SECURITY: Trailing slack bytes detected beyond PE WIN_CERTIFICATE table."
+                .to_string(),
+        );
+    }
+
+    file.seek(SeekFrom::Start(cert_off))
+        .map_err(|e| format!("Failed seeking WIN_CERTIFICATE header: {}", e))?;
+    let mut dw_len_buf = [0u8; 4];
+    file.read_exact(&mut dw_len_buf)
+        .map_err(|e| format!("Failed reading WIN_CERTIFICATE dwLength: {}", e))?;
+    let dw_len = u32::from_le_bytes(dw_len_buf);
+    if dw_len < 8 || dw_len > layout.cert_table_size {
+        return Err("SECURITY: Malformed WIN_CERTIFICATE dwLength.".to_string());
+    }
+
+    Ok(())
 }
 
 /// Returns whether this runtime requires a compile-time pinned Ed25519 publisher key
@@ -837,6 +1028,13 @@ pub fn verify_v3_footer(
             );
         }
     }
+
+    let footer_end = footer
+        .manifest_offset
+        .checked_add(footer.manifest_size)
+        .and_then(|v| v.checked_add(TCI_FOOTER_SIZE_V3 as u64))
+        .ok_or_else(|| "SECURITY: Overflow computing SFX V3 footer end.".to_string())?;
+    verify_pe_trailer_integrity(exe_path, footer.runtime_size, footer_end)?;
 
     let actual_runtime_sha = compute_runtime_sha256(exe_path, footer.runtime_size)?;
     if actual_runtime_sha != footer.runtime_sha256 {
@@ -954,6 +1152,13 @@ pub fn verify_v4_footer(
             );
         }
     }
+
+    let footer_end = footer
+        .sigblock_offset
+        .checked_add(footer.sigblock_size)
+        .and_then(|v| v.checked_add(TCI_FOOTER_SIZE_V4 as u64))
+        .ok_or_else(|| "SECURITY: Overflow computing SFX V4 footer end.".to_string())?;
+    verify_pe_trailer_integrity(exe_path, footer.runtime_size, footer_end)?;
 
     let actual_runtime_sha = compute_runtime_sha256(exe_path, footer.runtime_size)?;
     if actual_runtime_sha != footer.runtime_sha256 {
@@ -1146,7 +1351,7 @@ pub fn read_footer_from_current_exe() -> Option<TciFooter> {
 }
 
 /// Reads, verifies (Ed25519 for V3, hybrid Ed25519 + ML-DSA-65 for V4),
-/// and decrypts the appended `AppManifest` from the given executable.
+/// and unarmors the appended `AppManifest` from the given executable.
 pub fn read_appended_manifest_checked(exe_path: &Path) -> Result<Option<AppManifest>, String> {
     let footer = match read_footer_from_path(exe_path) {
         Some(f) => f,
@@ -1184,13 +1389,13 @@ pub fn read_appended_manifest_checked(exe_path: &Path) -> Result<Option<AppManif
     Ok(Some(manifest))
 }
 
-/// Reads and decrypts the appended `AppManifest` from the given executable.
+/// Reads and unarmors the appended `AppManifest` from the given executable.
 /// Fails closed if SFX V3/V4 verification fails.
 pub fn read_appended_manifest(exe_path: &Path) -> Option<AppManifest> {
     read_appended_manifest_checked(exe_path).ok().flatten()
 }
 
-/// Reads, verifies (V3 Ed25519 or V4 Hybrid Ed25519 + ML-DSA-65), and decrypts the appended `ui.zip` bytes,
+/// Reads, verifies (V3 Ed25519 or V4 Hybrid Ed25519 + ML-DSA-65), and unarmors the appended `ui.zip` bytes,
 /// verifying SHA-256 against the plaintext UI archive.
 pub fn read_appended_ui_zip(exe_path: &Path) -> Result<Option<Vec<u8>>, String> {
     let footer = match read_footer_from_path(exe_path) {
@@ -1382,9 +1587,20 @@ pub fn write_stripped_uninstaller(current_exe: &Path, uninstaller_dest: &Path) -
             let write_res = (|| -> Result<(), String> {
                 let mut out = create_exclusive_temp_file(&tmp_dest)?;
 
-                // 1. Copy runtime stub
+                // 1. Copy runtime stub (zeroing PE Authenticode CheckSum + Security Dir so stripped uninstall.exe is clean unsigned PE)
                 let mut runtime_reader = SectionReader::open(current_exe, 0, footer.runtime_size)
                     .map_err(|e| e.to_string())?;
+                let header_len = footer.runtime_size.min(4096) as usize;
+                let mut header_buf = vec![0u8; header_len];
+                runtime_reader
+                    .read_exact(&mut header_buf)
+                    .map_err(|e| e.to_string())?;
+                if let Some(layout) = parse_pe_authenticode_layout(&header_buf, footer.runtime_size)
+                {
+                    zero_range_in_chunk(&mut header_buf, 0, layout.checksum_offset, 4);
+                    zero_range_in_chunk(&mut header_buf, 0, layout.security_dir_offset, 8);
+                }
+                out.write_all(&header_buf).map_err(|e| e.to_string())?;
                 io::copy(&mut runtime_reader, &mut out).map_err(|e| e.to_string())?;
                 let mut offset = footer.runtime_size;
 
@@ -1478,13 +1694,12 @@ pub fn write_stripped_uninstaller(current_exe: &Path, uninstaller_dest: &Path) -
                 let _ = fs::remove_file(&tmp_dest);
                 return Err(e);
             }
-            if uninstaller_dest.exists() {
-                let _ = fs::remove_file(uninstaller_dest);
-            }
-            fs::rename(&tmp_dest, uninstaller_dest).map_err(|e| {
-                let _ = fs::remove_file(&tmp_dest);
-                format!("Failed moving uninstaller into place: {}", e)
-            })?;
+            let parent_dir = uninstaller_dest.parent().unwrap_or_else(|| Path::new("."));
+            crate::safe_fs::safe_replace_file_from_temp(parent_dir, &tmp_dest, uninstaller_dest)
+                .map_err(|e| {
+                    let _ = fs::remove_file(&tmp_dest);
+                    format!("Failed moving uninstaller into place: {}", e)
+                })?;
             return Ok(());
         }
     }
@@ -1509,11 +1724,11 @@ pub fn write_stripped_uninstaller(current_exe: &Path, uninstaller_dest: &Path) -
         return Err(format!("Failed to write uninstaller executable: {}", e));
     }
     drop(out);
-    if uninstaller_dest.exists() {
-        let _ = fs::remove_file(uninstaller_dest);
-    }
-    fs::rename(&tmp_dest, uninstaller_dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_dest);
-        format!("Failed to write uninstaller executable: {}", e)
-    })
+    let parent_dir = uninstaller_dest.parent().unwrap_or_else(|| Path::new("."));
+    crate::safe_fs::safe_replace_file_from_temp(parent_dir, &tmp_dest, uninstaller_dest).map_err(
+        |e| {
+            let _ = fs::remove_file(&tmp_dest);
+            format!("Failed to write uninstaller executable: {}", e)
+        },
+    )
 }

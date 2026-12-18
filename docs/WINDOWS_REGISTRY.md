@@ -46,11 +46,11 @@ Windows Registry Editor Version 5.00
 - **`App Paths`**:
   Registered under `Software\Microsoft\Windows\CurrentVersion\App Paths\<executableName>` (with `TciOwnerAppId = <AppId>`) so users can launch the application from `Win + R`.
 - **File Associations (`bundle.fileAssociations`)**:
-  Registered under `Software\Classes\.<ext>` and `Software\Classes\<AppId>.<ext>`, followed by `SHChangeNotify(SHCNE_ASSOCCHANGED)` to refresh Explorer icons immediately.
+  Registered under `Software\Classes\.<ext>` and `Software\Classes\<AppId>.<ext>` (validating extensions and blocking executable/script types like `.exe`, `.bat`, `.ps1`), followed by `SHChangeNotify(SHCNE_ASSOCCHANGED)` to refresh Explorer icons immediately.
 - **Custom URL Schemes (`urlSchemes`)**:
-  Registered under `Software\Classes\<scheme>` with the `URL Protocol` marker, `TciOwnerAppId`, and `shell\open\command` pointing to `"<exe>" "%1"`.
+  Validated against strict RFC 3986 syntax (`^[A-Za-z][A-Za-z0-9+.-]{0,63}$`, blocking reserved schemes like `http`, `https`, `file`, `javascript`, and `ms-*`) and registered under `Software\Classes\<scheme>` with the `URL Protocol` marker, `TciOwnerAppId`, and `shell\open\command` pointing to `"<exe>" "%1"`. Installing per-machine (`HKLM`) cleans up stale same-`app_id` entries in `HKCU` to prevent silent shadowing.
 - **Pre-Mutation Snapshots & Scope Isolation (`RegistrySnapshot`)**:
-  Before overwriting any existing `.ext` default handler, URL scheme handler, `App Paths` entry, or `Run` entry, `packages/core/src/registry.rs` snapshots prior values into `.tci/manifest.json` and stamps `TciOwnerAppId`. On rollback or uninstallation, prior handlers are restored cleanly and cleanup stays strictly isolated to the installed hive (`HKCU` for `perUser`, `HKLM` for `perMachine`, or `HKCU\Software\tci-sandbox\...` under `TCI_DRY_RUN=1`).
+  Before overwriting any existing `.ext` default handler, URL scheme handler, `App Paths` entry, or `Run` entry, `packages/core/src/registry.rs` snapshots prior values (including `previousOwnerAppId` and target `hive`) into `.tci/manifest.json` and stamps `TciOwnerAppId`. On rollback or uninstallation, uninstall verifies both `TciOwnerAppId` and `shell\open\command` executable target ownership before restoring prior handlers or deleting keys, and cleanup stays strictly isolated to the installed hive (`HKCU` for `perUser`, `HKLM` for `perMachine`, or `HKCU\Software\tci-sandbox\...` under `TCI_DRY_RUN=1`).
 
 ---
 

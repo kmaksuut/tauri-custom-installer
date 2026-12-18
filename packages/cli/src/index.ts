@@ -48,6 +48,7 @@ export function createProgram(): Command {
     .option('--skip-app-build', 'Skip building the main Tauri app before bundling')
     .option('--arch <architecture>', 'Target architecture: x64, arm64, x86', 'x64')
     .option('--sign', 'Sign generated installer using config certificate/command')
+    .option('--require-authenticode', 'Fail release build unless Authenticode signing is configured and succeeds')
     .option('--auto-keygen', 'Automatically generate and configure SFX signing keys if missing (including in CI)')
     .option('--hybrid', 'Use Hybrid V4 (Ed25519 + ML-DSA-65) when auto-generating signing keys (default)')
     .option('--no-hybrid', 'Use Ed25519-only SFX V3 when auto-generating signing keys')

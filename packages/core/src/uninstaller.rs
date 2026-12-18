@@ -1,18 +1,167 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::certs::{normalize_allowed_scope, normalize_allowed_store, normalize_sha256_thumbprint};
 use crate::disk::is_dangerous_install_path;
 use crate::extractor::{read_install_manifest, sanitize_archive_entry_path};
-use crate::models::{InstallManifest, UninstallOptions, UninstallProgress};
+use crate::models::{
+    AppManifest, HookAction, InstallManifest, InstalledCertificateEntry, UninstallOptions,
+    UninstallProgress,
+};
 use crate::process::close_running_app_processes_strict;
 use crate::registry::{check_existing_installation_with_name, restore_and_remove_registry_entries};
 use crate::safe_fs::{
-    create_restricted_directory, lock_verified_executable, safe_remove_empty_dir, safe_remove_file,
+    create_restricted_directory, lock_verified_executable, safe_remove_dir_self,
+    safe_remove_dir_tree, safe_remove_empty_dir, safe_remove_file, schedule_delete_on_reboot,
     verify_path_contained_no_reparse,
 };
 use crate::shortcuts::remove_shortcuts;
 
 pub use crate::safe_fs::is_reparse_point;
+
+fn collect_signed_cert_allowlist(auth: &AppManifest) -> Vec<(String, String, String)> {
+    let mut allowed = Vec::new();
+    let mut push_cert = |thumb: Option<&str>, store: &str, scope: &str| {
+        if let (Some(t), Ok(st), Ok(sc)) = (
+            thumb.and_then(|s| normalize_sha256_thumbprint(s).ok()),
+            normalize_allowed_store(store),
+            normalize_allowed_scope(scope),
+        ) {
+            allowed.push((t, st.to_string(), sc.to_string()));
+        }
+    };
+    for cert in &auth.certificates {
+        push_cert(cert.sha256_thumbprint.as_deref(), &cert.store, &cert.scope);
+    }
+    if let Some(ref hooks) = auth.hooks {
+        for hook in hooks.pre_install.iter().chain(hooks.post_install.iter()) {
+            if let HookAction::InstallCertificate {
+                store,
+                scope,
+                sha256_thumbprint,
+                ..
+            } = hook
+            {
+                push_cert(sha256_thumbprint.as_deref(), store, scope);
+            }
+        }
+    }
+    allowed
+}
+
+/// Filters certificate removal candidates from user-writable `.tci/manifest.json` against the
+/// signed `AppManifest` embedded in `uninstall.exe` so a tampered manifest cannot delete arbitrary system certificates.
+pub fn filter_uninstall_certificates(
+    installed: &[InstalledCertificateEntry],
+    authoritative: Option<&AppManifest>,
+) -> Vec<InstalledCertificateEntry> {
+    let Some(auth) = authoritative else {
+        return installed
+            .iter()
+            .filter(|c| {
+                c.added_by_tci
+                    && c.remove_on_uninstall
+                    && !c.store.trim().eq_ignore_ascii_case("Root")
+            })
+            .cloned()
+            .collect();
+    };
+
+    let allowed = collect_signed_cert_allowlist(auth);
+    installed
+        .iter()
+        .filter(|c| {
+            if !c.added_by_tci || !c.remove_on_uninstall {
+                return false;
+            }
+            let Ok(norm_t) = normalize_sha256_thumbprint(&c.sha256_thumbprint) else {
+                return false;
+            };
+            let Ok(norm_st) = normalize_allowed_store(&c.store) else {
+                return false;
+            };
+            let Ok(norm_sc) = normalize_allowed_scope(&c.scope) else {
+                return false;
+            };
+            allowed
+                .iter()
+                .any(|(at, ast, asc)| at == &norm_t && ast == norm_st && asc == norm_sc)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Bounds URL schemes read from `.tci/manifest.json` to those declared in the signed `AppManifest`.
+pub fn filter_uninstall_url_schemes(
+    recorded: &[String],
+    authoritative: Option<&AppManifest>,
+) -> Vec<String> {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_end_matches("://")
+            .trim_end_matches(':')
+            .to_ascii_lowercase()
+    };
+    let Some(auth) = authoritative else {
+        return recorded.to_vec();
+    };
+    let allowed: std::collections::HashSet<String> = auth
+        .url_schemes
+        .iter()
+        .map(|s| norm(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    recorded
+        .iter()
+        .filter(|s| allowed.contains(&norm(s)))
+        .cloned()
+        .collect()
+}
+
+/// Bounds file associations read from `.tci/manifest.json` to those declared in the signed `AppManifest`.
+pub fn filter_uninstall_file_associations(
+    recorded: &[String],
+    authoritative: Option<&AppManifest>,
+) -> Vec<String> {
+    let norm = |e: &str| e.trim().trim_start_matches('.').to_ascii_lowercase();
+    let Some(auth) = authoritative else {
+        return recorded.to_vec();
+    };
+    let allowed: std::collections::HashSet<String> = auth
+        .file_associations
+        .iter()
+        .map(|a| norm(&a.ext))
+        .filter(|e| !e.is_empty())
+        .collect();
+    recorded
+        .iter()
+        .filter(|e| allowed.contains(&norm(e)))
+        .cloned()
+        .collect()
+}
+
+fn resolve_bounded_install_scope<'a>(
+    manifest_scope: &'a str,
+    authoritative: Option<&'a AppManifest>,
+) -> &'a str {
+    if let Some(auth) = authoritative {
+        if auth.install_mode.eq_ignore_ascii_case("perMachine") {
+            return "perMachine";
+        }
+        if auth.install_mode.eq_ignore_ascii_case("perUser") {
+            return "perUser";
+        }
+        if manifest_scope.eq_ignore_ascii_case("perMachine") {
+            return "perMachine";
+        }
+        return "perUser";
+    }
+    if manifest_scope.eq_ignore_ascii_case("perMachine") {
+        "perMachine"
+    } else {
+        "perUser"
+    }
+}
 
 /// Verifies that `dir` is a legitimate installation directory belonging to `expected_app_id`:
 /// - Must pass `is_dangerous_install_path` and not be a reparse point
@@ -126,17 +275,50 @@ where
     let install_dir = resolve_authoritative_uninstall_dir(options, app_name, executable_name)?;
     let manifest = verify_dir_ownership(&install_dir, &options.app_id, executable_name)?;
 
-    let effective_app_id = manifest.app_id.as_str();
-    let effective_app_name = if manifest.app_name.trim().is_empty() {
-        app_name
-    } else {
-        manifest.app_name.as_str()
-    };
-    let effective_exe = if manifest.executable_name.trim().is_empty() {
-        executable_name
-    } else {
-        manifest.executable_name.as_str()
-    };
+    let signed_manifest = std::env::current_exe()
+        .ok()
+        .and_then(|p| crate::footer::read_appended_manifest(&p));
+
+    let effective_app_id = signed_manifest
+        .as_ref()
+        .map(|m| m.app_id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(manifest.app_id.as_str());
+    let effective_app_name = signed_manifest
+        .as_ref()
+        .map(|m| m.app_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if manifest.app_name.trim().is_empty() {
+                app_name
+            } else {
+                manifest.app_name.as_str()
+            }
+        });
+    let effective_exe = signed_manifest
+        .as_ref()
+        .map(|m| m.executable_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if manifest.executable_name.trim().is_empty() {
+                executable_name
+            } else {
+                manifest.executable_name.as_str()
+            }
+        });
+    let effective_scope =
+        resolve_bounded_install_scope(&manifest.install_scope, signed_manifest.as_ref());
+    let start_menu_folder = signed_manifest
+        .as_ref()
+        .and_then(|m| m.start_menu_folder.as_deref());
+    let allowed_certs =
+        filter_uninstall_certificates(&manifest.installed_certificates, signed_manifest.as_ref());
+    let allowed_schemes =
+        filter_uninstall_url_schemes(&manifest.url_schemes_registered, signed_manifest.as_ref());
+    let allowed_assocs = filter_uninstall_file_associations(
+        &manifest.file_associations_registered,
+        signed_manifest.as_ref(),
+    );
 
     // 1. Check & terminate running processes strictly inside `install_dir`
     on_progress(UninstallProgress {
@@ -177,8 +359,8 @@ where
         }
     }
 
-    // 4. Clean up certificates that TCI installed and marked `remove_on_uninstall`
-    for cert in &manifest.installed_certificates {
+    // 4. Clean up certificates that TCI installed and marked `remove_on_uninstall` (bounded by signed manifest)
+    for cert in &allowed_certs {
         if cert.added_by_tci && cert.remove_on_uninstall {
             let _ = crate::certs::remove_certificate_by_thumbprint(
                 &cert.sha256_thumbprint,
@@ -188,15 +370,19 @@ where
         }
     }
 
-    // 5. Remove shortcuts
+    // 5. Remove shortcuts (strictly contained inside Desktop / Start Menu roots)
     on_progress(UninstallProgress {
         stage: "removing_shortcuts".into(),
         percent: 80.0,
         message: "Removing Desktop and Start Menu shortcuts...".into(),
     });
-    remove_shortcuts(effective_app_name, None, &manifest.shortcuts_created);
+    remove_shortcuts(
+        effective_app_name,
+        start_menu_folder,
+        &manifest.shortcuts_created,
+    );
 
-    // 6. Restore / remove registry entries strictly scoped to `manifest.install_scope`
+    // 6. Restore / remove registry entries strictly scoped and bounded by signed manifest
     on_progress(UninstallProgress {
         stage: "removing_registry".into(),
         percent: 92.0,
@@ -205,10 +391,10 @@ where
     restore_and_remove_registry_entries(
         effective_app_id,
         effective_app_name,
-        Some(manifest.install_scope.as_str()),
+        Some(effective_scope),
         Some(effective_exe),
-        &manifest.url_schemes_registered,
-        &manifest.file_associations_registered,
+        &allowed_schemes,
+        &allowed_assocs,
         Some(&install_dir.to_string_lossy()),
         manifest.registry_snapshot.as_ref(),
     )?;
@@ -300,7 +486,7 @@ pub fn purge_application_user_data(app_id: &str, app_name: &str) {
                 && target != base_dir
                 && verify_path_contained_no_reparse(&base_dir, &target).is_ok()
             {
-                let _ = fs::remove_dir_all(&target);
+                let _ = safe_remove_dir_tree(&base_dir, &target);
             }
         }
     }
@@ -351,15 +537,15 @@ fn spawn_cleanup_worker(install_dir: &Path, app_id: &str, app_name: &str) -> Res
 
         let worker_exe = worker_dir.join("tci-worker.exe");
         if let Err(err) = crate::footer::write_stripped_uninstaller(&current_exe, &worker_exe) {
-            let _ = fs::remove_dir_all(&worker_dir);
+            let _ = safe_remove_dir_tree(&worker_dir, &worker_dir);
             return Err(err);
         }
 
         let exe_lock = match lock_verified_executable(&worker_dir, &worker_exe) {
             Ok(lock) => lock,
             Err(err) => {
-                let _ = fs::remove_file(&worker_exe);
-                let _ = fs::remove_dir(&worker_dir);
+                let _ = safe_remove_file(&worker_dir, &worker_exe);
+                let _ = safe_remove_dir_self(&worker_dir);
                 return Err(err);
             }
         };
@@ -379,8 +565,8 @@ fn spawn_cleanup_worker(install_dir: &Path, app_id: &str, app_name: &str) -> Res
         let spawn_res = cmd.spawn();
         drop(exe_lock);
         if let Err(e) = spawn_res {
-            let _ = fs::remove_file(&worker_exe);
-            let _ = fs::remove_dir(&worker_dir);
+            let _ = safe_remove_file(&worker_dir, &worker_exe);
+            let _ = safe_remove_dir_self(&worker_dir);
             return Err(format!("Failed to spawn cleanup worker: {}", e));
         }
 
@@ -396,19 +582,8 @@ fn spawn_cleanup_worker(install_dir: &Path, app_id: &str, app_name: &str) -> Res
         let _ = app_name;
         let uninst = install_dir.join("uninstall.exe");
         let _ = safe_remove_file(install_dir, &uninst);
-        let _ = fs::remove_dir(install_dir);
+        let _ = safe_remove_dir_self(install_dir);
         Ok(())
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn schedule_delete_on_reboot(path: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    unsafe {
-        let _ = MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
     }
 }
 
@@ -422,6 +597,20 @@ fn normalize_dir_key(path: &str) -> String {
 pub fn run_worker_cleanup(target_dir: &str, app_id: &str, app_name: &str) {
     std::thread::sleep(std::time::Duration::from_millis(800));
 
+    let signed_manifest = std::env::current_exe()
+        .ok()
+        .and_then(|p| crate::footer::read_appended_manifest(&p));
+    let effective_app_id = signed_manifest
+        .as_ref()
+        .map(|m| m.app_id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(app_id);
+    let effective_app_name = signed_manifest
+        .as_ref()
+        .map(|m| m.app_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(app_name);
+
     let path = Path::new(target_dir);
     if !path.exists() || is_dangerous_install_path(path).is_some() || is_reparse_point(path) {
         return;
@@ -430,13 +619,13 @@ pub fn run_worker_cleanup(target_dir: &str, app_id: &str, app_name: &str) {
     let uninst = path.join("uninstall.exe");
     let tci_dir = path.join(".tci");
     let local_manifest_path = tci_dir.join("manifest.json");
-    let manifest_opt = read_install_manifest(path, app_id);
+    let manifest_opt = read_install_manifest(path, effective_app_id);
 
     if local_manifest_path.exists() {
         if let Some(ref m) = manifest_opt {
-            let same_id = !app_id.trim().is_empty() && m.app_id == app_id;
-            let same_name =
-                !app_name.trim().is_empty() && m.app_name.eq_ignore_ascii_case(app_name);
+            let same_id = !effective_app_id.trim().is_empty() && m.app_id == effective_app_id;
+            let same_name = !effective_app_name.trim().is_empty()
+                && m.app_name.eq_ignore_ascii_case(effective_app_name);
             if !same_id && !same_name {
                 return;
             }
@@ -445,13 +634,14 @@ pub fn run_worker_cleanup(target_dir: &str, app_id: &str, app_name: &str) {
 
     let has_tci_artifacts = (uninst.exists() && !is_reparse_point(&uninst))
         || (tci_dir.exists() && !is_reparse_point(&tci_dir));
-    let registry_matches = check_existing_installation_with_name(app_id, Some(app_name))
-        .map(|e| normalize_dir_key(&e.install_path) == normalize_dir_key(target_dir))
-        .unwrap_or(false);
+    let registry_matches =
+        check_existing_installation_with_name(effective_app_id, Some(effective_app_name))
+            .map(|e| normalize_dir_key(&e.install_path) == normalize_dir_key(target_dir))
+            .unwrap_or(false);
     let backup_manifest_matches = manifest_opt
         .as_ref()
         .map(|m| {
-            (m.app_id == app_id || m.app_name.eq_ignore_ascii_case(app_name))
+            (m.app_id == effective_app_id || m.app_name.eq_ignore_ascii_case(effective_app_name))
                 && normalize_dir_key(&m.install_dir) == normalize_dir_key(target_dir)
         })
         .unwrap_or(false);
@@ -470,35 +660,47 @@ pub fn run_worker_cleanup(target_dir: &str, app_id: &str, app_name: &str) {
             let _ = safe_remove_empty_dir(path, &tci_dir);
         }
         // Only remove `path` if it is now completely empty
-        if fs::remove_dir(path).is_ok() || !uninst.exists() {
+        if safe_remove_dir_self(path).unwrap_or(false) || !uninst.exists() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(350));
     }
-    let _ = fs::remove_dir(path);
+    let _ = safe_remove_dir_self(path);
 
-    let scope = manifest_opt.as_ref().map(|m| m.install_scope.as_str());
-    let snap = manifest_opt.as_ref().and_then(|m| m.registry_snapshot.as_ref());
-    let exe_name = manifest_opt
+    let scope = manifest_opt
         .as_ref()
-        .map(|m| m.executable_name.as_str());
+        .map(|m| resolve_bounded_install_scope(&m.install_scope, signed_manifest.as_ref()));
+    let snap = manifest_opt.as_ref().and_then(|m| m.registry_snapshot.as_ref());
+    let exe_name = signed_manifest
+        .as_ref()
+        .map(|m| m.executable_name.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| manifest_opt.as_ref().map(|m| m.executable_name.as_str()));
     let schemes = manifest_opt
         .as_ref()
-        .map(|m| m.url_schemes_registered.as_slice())
-        .unwrap_or(&[]);
+        .map(|m| filter_uninstall_url_schemes(&m.url_schemes_registered, signed_manifest.as_ref()))
+        .unwrap_or_default();
     let assocs = manifest_opt
         .as_ref()
-        .map(|m| m.file_associations_registered.as_slice())
-        .unwrap_or(&[]);
+        .map(|m| {
+            filter_uninstall_file_associations(
+                &m.file_associations_registered,
+                signed_manifest.as_ref(),
+            )
+        })
+        .unwrap_or_default();
+    let start_menu_folder = signed_manifest
+        .as_ref()
+        .and_then(|m| m.start_menu_folder.as_deref());
 
-    remove_shortcuts(app_name, None, &[]);
+    remove_shortcuts(effective_app_name, start_menu_folder, &[]);
     let _ = restore_and_remove_registry_entries(
-        app_id,
-        app_name,
+        effective_app_id,
+        effective_app_name,
         scope,
         exe_name,
-        schemes,
-        assocs,
+        &schemes,
+        &assocs,
         Some(target_dir),
         snap,
     );

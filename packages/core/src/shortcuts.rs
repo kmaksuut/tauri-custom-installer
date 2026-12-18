@@ -512,32 +512,62 @@ pub fn pick_folder_dialog(initial_path: Option<&str>) -> Result<Option<String>, 
 }
 
 pub fn remove_shortcuts(app_name: &str, start_menu_folder: Option<&str>, recorded_shortcuts: &[String]) {
+    use crate::disk::sanitize_folder_name;
+    use crate::extractor::sanitize_archive_entry_path;
+    use crate::safe_fs::{safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse};
+
+    let allowed_roots: Vec<PathBuf> = [
+        get_desktop_dir(),
+        get_common_desktop_dir(),
+        get_start_menu_dir(),
+        get_common_start_menu_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
     for path_str in recorded_shortcuts {
         let p = Path::new(path_str);
-        if p.exists() && p.extension().map(|e| e.eq_ignore_ascii_case("lnk")).unwrap_or(false) {
-            let _ = fs::remove_file(p);
+        if !p
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        if let Some(root) = allowed_roots
+            .iter()
+            .find(|r| verify_path_contained_no_reparse(r, p).is_ok())
+        {
+            let _ = safe_remove_file(root, p);
         }
     }
 
-    for desktop in [get_desktop_dir(), get_common_desktop_dir()].into_iter().flatten() {
-        let lnk = desktop.join(format!("{}.lnk", app_name));
-        if lnk.exists() {
-            let _ = fs::remove_file(lnk);
-        }
+    let clean_name = sanitize_folder_name(app_name);
+    if clean_name.is_empty() || clean_name == "." || clean_name == ".." {
+        return;
     }
 
-    for start_menu in [get_start_menu_dir(), get_common_start_menu_dir()].into_iter().flatten() {
-        let lnk = start_menu.join(format!("{}.lnk", app_name));
-        if lnk.exists() {
-            let _ = fs::remove_file(lnk);
-        }
+    for desktop in [get_desktop_dir(), get_common_desktop_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let lnk = desktop.join(format!("{}.lnk", clean_name));
+        let _ = safe_remove_file(&desktop, &lnk);
+    }
+
+    for start_menu in [get_start_menu_dir(), get_common_start_menu_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let lnk = start_menu.join(format!("{}.lnk", clean_name));
+        let _ = safe_remove_file(&start_menu, &lnk);
         if let Some(folder) = start_menu_folder {
-            let sub = start_menu.join(folder);
-            let sub_lnk = sub.join(format!("{}.lnk", app_name));
-            if sub_lnk.exists() {
-                let _ = fs::remove_file(sub_lnk);
+            if let Some(clean_folder) = sanitize_archive_entry_path(folder) {
+                let sub = start_menu.join(clean_folder);
+                let sub_lnk = sub.join(format!("{}.lnk", clean_name));
+                let _ = safe_remove_file(&start_menu, &sub_lnk);
+                let _ = safe_remove_empty_dir(&start_menu, &sub);
             }
-            let _ = fs::remove_dir(&sub);
         }
     }
 }

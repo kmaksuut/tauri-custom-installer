@@ -133,6 +133,7 @@ export interface SfxInspectionResult {
   ed25519SignatureValid?: boolean;
   mlDsa65SignatureValid?: boolean;
   runtimeDigestValid?: boolean;
+  trailerValid?: boolean;
   ed25519PubkeyHex?: string;
   mlDsa65PubkeySha256Hex?: string;
   hasAuthenticodeTrailer: boolean;
@@ -725,6 +726,121 @@ function validateCanonicalLayout(
   return manifestOffset + manifestSize === footerStart;
 }
 
+export interface PeAuthenticodeLayout {
+  checksumOffset: number;
+  securityDirOffset: number;
+  certTableOffset: number;
+  certTableSize: number;
+}
+
+/**
+ * Parses PE OptionalHeader `CheckSum` and `IMAGE_DIRECTORY_ENTRY_SECURITY` offsets within `runtimeSize`.
+ * Returns `null` for non-PE synthetic test buffers.
+ */
+export function parsePeAuthenticodeLayout(
+  buf: Buffer,
+  runtimeSize: number
+): PeAuthenticodeLayout | null {
+  if (buf.length < 64 || buf[0] !== 0x4d || buf[1] !== 0x5a) {
+    return null;
+  }
+  const eLfanew = buf.readUInt32LE(60);
+  if (eLfanew + 24 > buf.length || eLfanew + 24 > runtimeSize) {
+    return null;
+  }
+  if (
+    buf[eLfanew] !== 0x50 ||
+    buf[eLfanew + 1] !== 0x45 ||
+    buf[eLfanew + 2] !== 0x00 ||
+    buf[eLfanew + 3] !== 0x00
+  ) {
+    return null;
+  }
+
+  const coffStart = eLfanew + 4;
+  const sizeOfOptionalHeader = buf.readUInt16LE(coffStart + 16);
+  const optOffset = coffStart + 20;
+  if (optOffset + 2 > buf.length) {
+    return null;
+  }
+  const magic = buf.readUInt16LE(optOffset);
+  const numRvaRel = magic === 0x010b ? 92 : magic === 0x020b ? 108 : -1;
+  const secDirRel = magic === 0x010b ? 128 : magic === 0x020b ? 144 : -1;
+  if (numRvaRel < 0 || secDirRel < 0 || sizeOfOptionalHeader < secDirRel + 8) {
+    return null;
+  }
+
+  const checksumOffset = optOffset + 64;
+  const numRvaOffset = optOffset + numRvaRel;
+  const securityDirOffset = optOffset + secDirRel;
+  if (securityDirOffset + 8 > runtimeSize || securityDirOffset + 8 > buf.length) {
+    return null;
+  }
+
+  const numRva = buf.readUInt32LE(numRvaOffset);
+  if (numRva <= 4) {
+    return null;
+  }
+
+  const certTableOffset = buf.readUInt32LE(securityDirOffset);
+  const certTableSize = buf.readUInt32LE(securityDirOffset + 4);
+  return {
+    checksumOffset,
+    securityDirOffset,
+    certTableOffset,
+    certTableSize,
+  };
+}
+
+/**
+ * Computes canonical SHA-256 over `[0..runtimeSize]`, zeroing PE Authenticode `CheckSum`
+ * and `IMAGE_DIRECTORY_ENTRY_SECURITY` so post-build `signtool` signatures remain valid.
+ */
+export function computeCanonicalRuntimeSha256(buf: Buffer, runtimeSize: number): Buffer {
+  const layout = parsePeAuthenticodeLayout(buf, runtimeSize);
+  const slice = buf.subarray(0, runtimeSize);
+  if (!layout) {
+    return crypto.createHash('sha256').update(slice).digest();
+  }
+  const copy = Buffer.from(slice);
+  copy.fill(0, layout.checksumOffset, layout.checksumOffset + 4);
+  copy.fill(0, layout.securityDirOffset, layout.securityDirOffset + 8);
+  return crypto.createHash('sha256').update(copy).digest();
+}
+
+/**
+ * Verifies any trailing bytes after `footerEnd` match PE `IMAGE_DIRECTORY_ENTRY_SECURITY`
+ * (`WIN_CERTIFICATE`) cleanly without slack-space smuggling.
+ */
+export function verifyPeAuthenticodeTrailer(
+  buf: Buffer,
+  runtimeSize: number,
+  footerEnd: number
+): boolean {
+  if (buf.length < footerEnd) return false;
+  const layout = parsePeAuthenticodeLayout(buf, runtimeSize);
+  if (!layout) {
+    return true;
+  }
+  if (buf.length === footerEnd) {
+    return layout.certTableOffset === 0 && layout.certTableSize === 0;
+  }
+  if (layout.certTableOffset === 0 || layout.certTableSize < 8) {
+    return false;
+  }
+  if (layout.certTableOffset < footerEnd || layout.certTableOffset > footerEnd + 7) {
+    return false;
+  }
+  for (let i = footerEnd; i < layout.certTableOffset; i++) {
+    if (buf[i] !== 0) return false;
+  }
+  if (layout.certTableOffset + layout.certTableSize !== buf.length) {
+    return false;
+  }
+  const dwLength = buf.readUInt32LE(layout.certTableOffset);
+  return dwLength >= 8 && dwLength <= layout.certTableSize;
+}
+
 export function applyExecutableIcon(exe: Buffer, icoPath: string): Buffer {
   const ntExe = ResEdit.NtExecutable.from(exe, { ignoreCert: true });
   const res = ResEdit.NtExecutableResource.from(ntExe);
@@ -789,7 +905,7 @@ export function buildSfxExecutable(input: SfxBuildInput): SfxBuildOutput {
       : Buffer.alloc(0);
 
   const payloadBuf = fs.readFileSync(input.payloadPath);
-  const runtimeSha256 = crypto.createHash('sha256').update(runtimeBuf).digest();
+  const runtimeSha256 = computeCanonicalRuntimeSha256(runtimeBuf, runtimeBuf.length);
   const payloadSha256 = crypto.createHash('sha256').update(payloadBuf).digest();
   const uiSha256 =
     plaintextUiBuf.length > 0
@@ -1123,11 +1239,9 @@ export function inspectSfxExecutable(exePath: string): SfxInspectionResult {
       const manifestSha256 = footerSlice.subarray(136, 168);
       const runtimeSha256 = footerSlice.subarray(168, 200);
 
-      const actualRuntimeDigest = crypto
-        .createHash('sha256')
-        .update(buf.subarray(0, runtimeSize))
-        .digest();
+      const actualRuntimeDigest = computeCanonicalRuntimeSha256(buf, runtimeSize);
       const runtimeDigestValid = actualRuntimeDigest.equals(runtimeSha256);
+      const trailerValid = verifyPeAuthenticodeTrailer(buf, runtimeSize, end);
 
       let ed25519SignatureValid = false;
       let mlDsa65SignatureValid = false;
@@ -1188,7 +1302,8 @@ export function inspectSfxExecutable(exePath: string): SfxInspectionResult {
         mlDsa65SignatureValid = false;
       }
 
-      const signatureValid = runtimeDigestValid && ed25519SignatureValid && mlDsa65SignatureValid;
+      const signatureValid =
+        runtimeDigestValid && trailerValid && ed25519SignatureValid && mlDsa65SignatureValid;
 
       return {
         hasFooter: true,
@@ -1200,6 +1315,7 @@ export function inspectSfxExecutable(exePath: string): SfxInspectionResult {
         ed25519SignatureValid,
         mlDsa65SignatureValid,
         runtimeDigestValid,
+        trailerValid,
         ed25519PubkeyHex,
         mlDsa65PubkeySha256Hex,
         hasAuthenticodeTrailer: end < fileSizeBytes,
@@ -1246,11 +1362,9 @@ export function inspectSfxExecutable(exePath: string): SfxInspectionResult {
       const setupSig = footerSlice.subarray(216, 280);
       const uninstSig = footerSlice.subarray(280, 344);
 
-      const actualRuntimeDigest = crypto
-        .createHash('sha256')
-        .update(buf.subarray(0, runtimeSize))
-        .digest();
+      const actualRuntimeDigest = computeCanonicalRuntimeSha256(buf, runtimeSize);
       const runtimeDigestValid = actualRuntimeDigest.equals(runtimeSha256);
+      const trailerValid = verifyPeAuthenticodeTrailer(buf, runtimeSize, end);
 
       let signatureValid = false;
       try {
@@ -1272,7 +1386,9 @@ export function inspectSfxExecutable(exePath: string): SfxInspectionResult {
           manifestSha256,
         });
         signatureValid =
-          runtimeDigestValid && crypto.verify(null, msg, pubKeyObj, useSetup ? setupSig : uninstSig);
+          runtimeDigestValid &&
+          trailerValid &&
+          crypto.verify(null, msg, pubKeyObj, useSetup ? setupSig : uninstSig);
       } catch {
         signatureValid = false;
       }
@@ -1286,6 +1402,7 @@ export function inspectSfxExecutable(exePath: string): SfxInspectionResult {
         signatureValid,
         ed25519SignatureValid: signatureValid,
         runtimeDigestValid,
+        trailerValid,
         ed25519PubkeyHex: pubkey.toString('hex'),
         hasAuthenticodeTrailer: end < fileSizeBytes,
         footerOffset: footerStart,

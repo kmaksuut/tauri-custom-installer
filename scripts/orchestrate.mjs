@@ -492,13 +492,14 @@ function collectCoreAndRepoAuditIssues() {
   // 2. Security Invariants in packages/core/src
   const coreChecks = [
     { file: 'packages/core/src/extractor.rs', patterns: ['get_authoritative_manifest', 'sanitize_archive_entry_path', 'MAX_SINGLE_FILE_BYTES', 'MAX_TOTAL_EXTRACTED_BYTES', 'is_reparse_point', 'safe_create_dir_all', 'safe_create_file'] },
-    { file: 'packages/core/src/uninstaller.rs', patterns: ['pub use crate::safe_fs::is_reparse_point', 'is_dangerous_install_path', 'has_tci_artifacts', 'verify_dir_ownership', 'create_restricted_directory', 'lock_verified_executable'] },
-    { file: 'packages/core/src/commands.rs', patterns: ['get_authoritative_manifest', 'is_allowed_hook_registry_key', 'lock_verified_executable', 'safe_create_file', 'validate_external_url', 'remove_stale_registrations', 'install_certificate_file', 'ELEVATION_REQUIRED'] },
-    { file: 'packages/core/src/certs.rs', patterns: ['normalize_allowed_store', 'parse_certificate_bytes', 'verify_cert_thumbprint', 'is_reparse_point', 'is_dry_run', 'MISSING_THUMBPRINT'] },
-    { file: 'packages/core/src/footer.rs', patterns: ['TCI_FOOTER_MAGIC_V2', 'TCI_FOOTER_MAGIC_V3', 'transform_armor_bytes', 'verify_v3_footer', 'require_pinned_v3'] },
-    { file: 'packages/core/src/safe_fs.rs', patterns: ['verify_path_contained_no_reparse', 'safe_remove_file', 'atomic_write_file', 'create_restricted_directory', 'safe_create_dir_all', 'safe_create_file', 'lock_verified_executable'] },
+    { file: 'packages/core/src/uninstaller.rs', patterns: ['pub use crate::safe_fs::is_reparse_point', 'is_dangerous_install_path', 'has_tci_artifacts', 'verify_dir_ownership', 'create_restricted_directory', 'lock_verified_executable', 'filter_uninstall_certificates'] },
+    { file: 'packages/core/src/commands.rs', patterns: ['get_authoritative_manifest', 'is_allowed_hook_registry_key', 'lock_verified_executable', 'safe_create_file', 'validate_external_url', 'remove_stale_registrations', 'install_certificate_file', 'ELEVATION_REQUIRED', 'spawn_de_elevated_process'] },
+    { file: 'packages/core/src/certs.rs', patterns: ['normalize_allowed_store', 'parse_certificate_bytes', 'verify_cert_thumbprint', 'is_reparse_point', 'is_dry_run', 'MISSING_THUMBPRINT', 'root-ca-install'] },
+    { file: 'packages/core/src/footer.rs', patterns: ['TCI_FOOTER_MAGIC_V2', 'TCI_FOOTER_MAGIC_V3', 'transform_armor_bytes', 'verify_v3_footer', 'require_pinned_v3', 'parse_pe_authenticode_layout', 'verify_pe_trailer_integrity'] },
+    { file: 'packages/core/src/registry.rs', patterns: ['normalize_and_validate_url_scheme', 'normalize_and_validate_file_extension'] },
+    { file: 'packages/core/src/safe_fs.rs', patterns: ['verify_path_contained_no_reparse', 'safe_remove_file', 'atomic_write_file', 'create_restricted_directory', 'safe_create_dir_all', 'safe_create_file', 'lock_verified_executable', 'nNumberOfLinks'] },
     { file: 'packages/core/src/transaction.rs', patterns: ['InstallTransaction'] },
-    { file: 'packages/core/src/lib.rs', patterns: ['percent_decode_path', 'sanitize_archive_entry_path'] },
+    { file: 'packages/core/src/lib.rs', patterns: ['percent_decode_path', 'sanitize_archive_entry_path', 'SetDllDirectoryW', 'harden_elevated_webview2_profile'] },
     { file: 'packages/core/src/models.rs', patterns: ['#[serde(default)]'] },
   ];
 

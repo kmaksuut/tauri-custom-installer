@@ -6,7 +6,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use ml_dsa::{Keypair, MlDsa65, SigningKey as MlDsaSigningKey};
 use sha2::{Digest, Sha256};
 use tauri_custom_installer_core::certs::{
-    install_certificate_file_with_policy, verify_cert_thumbprint,
+    install_certificate_file, install_certificate_file_with_policy, verify_cert_thumbprint,
 };
 use tauri_custom_installer_core::commands::{
     is_allowed_hook_registry_key, run_declarative_hooks, run_declarative_hooks_in_tx,
@@ -28,18 +28,27 @@ use tauri_custom_installer_core::footer::{
     TCI_RUNTIME_PIN_RECORD_SIZE,
 };
 use tauri_custom_installer_core::models::{
-    HookAction, HookErrorPolicy, InstallManifest, InstallOptions, UninstallOptions,
+    AppManifest, CertificateConfig, FileAssociation, HookAction, HookErrorPolicy, InstallManifest,
+    InstallOptions, InstalledCertificateEntry, UninstallOptions,
 };
 use tauri_custom_installer_core::process::{
     check_running_process_in_dir, close_running_app_processes_strict,
 };
+use tauri_custom_installer_core::registry::{
+    normalize_and_validate_file_extension, normalize_and_validate_url_scheme,
+    register_full_installation_with_snapshot, restore_and_remove_registry_entries,
+};
 use tauri_custom_installer_core::safe_fs::{
     atomic_write_file, create_restricted_directory, has_reparse_ancestor, is_reparse_point,
     lock_verified_executable, safe_create_dir_all, safe_create_file, safe_open_read,
-    safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
+    safe_remove_dir_tree, safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
 };
+use tauri_custom_installer_core::shortcuts::remove_shortcuts;
 use tauri_custom_installer_core::transaction::InstallTransaction;
-use tauri_custom_installer_core::uninstaller::resolve_authoritative_uninstall_dir;
+use tauri_custom_installer_core::uninstaller::{
+    filter_uninstall_certificates, filter_uninstall_file_associations, filter_uninstall_url_schemes,
+    resolve_authoritative_uninstall_dir,
+};
 
 static DRY_RUN_ENV_LOCK: Mutex<()> = Mutex::new(());
 static EXTRACTION_CANCEL_LOCK: Mutex<()> = Mutex::new(());
@@ -1571,4 +1580,554 @@ fn rollback_report_is_clean_and_ipc_bounds_enforced() {
     let mut bad_onboarding = valid_opts;
     bad_onboarding.onboarding_data = Some(serde_json::json!({ "blob": "a".repeat(70_000) }));
     assert!(validate_install_options_bounds(&bad_onboarding).is_err());
+}
+
+fn make_minimal_pe32plus_runtime(size: usize) -> (Vec<u8>, usize, usize) {
+    assert!(size >= 512);
+    let mut pe = vec![0u8; size];
+    pe[0..2].copy_from_slice(b"MZ");
+    let e_lfanew: usize = 0x80;
+    pe[60..64].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+    pe[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+    let coff = e_lfanew + 4;
+    let opt = coff + 20;
+    let size_of_opt: u16 = 240;
+    pe[coff + 16..coff + 18].copy_from_slice(&size_of_opt.to_le_bytes());
+    // PE32+ magic 0x020B
+    pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+    let checksum_off = opt + 64;
+    let num_rva_off = opt + 108;
+    let sec_dir_off = opt + 144;
+    pe[num_rva_off..num_rva_off + 4].copy_from_slice(&16u32.to_le_bytes());
+    (pe, checksum_off, sec_dir_off)
+}
+
+#[test]
+fn sfx_v3_and_v4_pe_authenticode_coexistence_and_slack_space_rejection() {
+    let dir = TempDir::new("tci-pe-auth");
+    let (runtime, checksum_off, sec_dir_off) = make_minimal_pe32plus_runtime(512);
+    let ui_plain = b"PK_TEST_PE_UI".to_vec();
+    let payload = b"ZSTD_TEST_PE_PAYLOAD".to_vec();
+    let manifest_json = serde_json::to_vec(&serde_json::json!({
+        "appName": "PeAuthApp",
+        "appId": "com.audit.peauth",
+        "version": "0.4.2",
+        "publisher": "Audit Corp",
+        "executableName": "peauth.exe"
+    }))
+    .unwrap();
+
+    let runtime_sha: [u8; 32] = Sha256::digest(&runtime).into();
+    let ui_sha: [u8; 32] = Sha256::digest(&ui_plain).into();
+    let payload_sha: [u8; 32] = Sha256::digest(&payload).into();
+    let manifest_sha: [u8; 32] = Sha256::digest(&manifest_json).into();
+    let runtime_size = runtime.len() as u64;
+
+    let mut ui_armored = ui_plain;
+    transform_armor_v3_bytes(
+        &mut ui_armored,
+        &manifest_sha,
+        &ui_sha,
+        runtime_size,
+        ARMOR_SECTION_UI,
+    );
+    let mut manifest_armored = manifest_json;
+    transform_armor_v3_bytes(
+        &mut manifest_armored,
+        &manifest_sha,
+        &ui_sha,
+        runtime_size,
+        ARMOR_SECTION_MANIFEST,
+    );
+
+    let ui_offset = runtime_size;
+    let ui_size = ui_armored.len() as u64;
+    let payload_offset = ui_offset + ui_size;
+    let payload_size = payload.len() as u64;
+    let manifest_offset = payload_offset + payload_size;
+    let manifest_size = manifest_armored.len() as u64;
+
+    // 1. Test V4 Hybrid + Authenticode CheckSum/SecurityDir mutation + zero pad + WIN_CERTIFICATE
+    let ed_sk = SigningKey::from_bytes(&[11u8; 32]);
+    let ed_pk = ed_sk.verifying_key().to_bytes();
+    let pq_sk = MlDsaSigningKey::<MlDsa65>::from_seed(&[22u8; 32].into());
+    let pq_pk_bytes = pq_sk.verifying_key().encode().as_slice().to_vec();
+    let pq_sha: [u8; 32] = Sha256::digest(&pq_pk_bytes).into();
+
+    let sigblock_offset = manifest_offset + manifest_size;
+    let sigblock_size =
+        (10 + (7 + 32 + 64 + 64) + (7 + ML_DSA_65_PUBKEY_BYTES + 2 * ML_DSA_65_SIG_BYTES)) as u64;
+    let pubkeys = [
+        (SIG_ALG_ED25519, ed_pk.as_slice()),
+        (SIG_ALG_ML_DSA_65, pq_pk_bytes.as_slice()),
+    ];
+    let setup_msg = build_v4_signing_message(
+        SFX_V4_DOMAIN_SETUP,
+        runtime_size,
+        &runtime_sha,
+        ui_offset,
+        ui_size,
+        &ui_sha,
+        payload_offset,
+        payload_size,
+        &payload_sha,
+        manifest_offset,
+        manifest_size,
+        &manifest_sha,
+        sigblock_offset,
+        sigblock_size,
+        &pubkeys,
+    );
+    let stripped_manifest_offset = ui_offset + ui_size;
+    let stripped_sigblock_offset = stripped_manifest_offset + manifest_size;
+    let uninst_msg = build_v4_signing_message(
+        SFX_V4_DOMAIN_UNINSTALLER,
+        runtime_size,
+        &runtime_sha,
+        ui_offset,
+        ui_size,
+        &ui_sha,
+        stripped_manifest_offset,
+        0,
+        &[0u8; 32],
+        stripped_manifest_offset,
+        manifest_size,
+        &manifest_sha,
+        stripped_sigblock_offset,
+        sigblock_size,
+        &pubkeys,
+    );
+
+    let sigblock = encode_v4_sigblock(&[
+        V4SigEntry {
+            alg_id: SIG_ALG_ED25519,
+            pubkey: ed_pk.to_vec(),
+            setup_signature: ed_sk.sign(&setup_msg).to_bytes().to_vec(),
+            uninstaller_signature: ed_sk.sign(&uninst_msg).to_bytes().to_vec(),
+        },
+        V4SigEntry {
+            alg_id: SIG_ALG_ML_DSA_65,
+            pubkey: pq_pk_bytes,
+            setup_signature: pq_sk.sign(&setup_msg).encode().as_slice().to_vec(),
+            uninstaller_signature: pq_sk.sign(&uninst_msg).encode().as_slice().to_vec(),
+        },
+    ])
+    .unwrap();
+
+    let v4_footer = TciFooter {
+        runtime_size,
+        ui_offset,
+        ui_size,
+        payload_offset,
+        payload_size,
+        manifest_offset,
+        manifest_size,
+        sigblock_offset,
+        sigblock_size,
+        payload_sha256: payload_sha,
+        ui_sha256: ui_sha,
+        manifest_sha256: manifest_sha,
+        runtime_sha256: runtime_sha,
+        format_version: 4,
+        is_v2_armored: true,
+        ..Default::default()
+    };
+
+    let mut base_v4 = Vec::new();
+    base_v4.extend_from_slice(&runtime);
+    base_v4.extend_from_slice(&ui_armored);
+    base_v4.extend_from_slice(&payload);
+    base_v4.extend_from_slice(&manifest_armored);
+    base_v4.extend_from_slice(&sigblock);
+    base_v4.extend_from_slice(&v4_footer.to_v4_bytes());
+
+    // Simulate `signtool` Authenticode signing: CheckSum + 8-byte alignment zero pad + WIN_CERTIFICATE
+    let mut signed_v4 = base_v4.clone();
+    let footer_end = signed_v4.len();
+    let pad_len = (8 - (footer_end % 8)) % 8;
+    signed_v4.resize(footer_end + pad_len, 0);
+    let cert_off = signed_v4.len() as u32;
+    let mut win_cert = vec![0u8; 32];
+    win_cert[0..4].copy_from_slice(&32u32.to_le_bytes()); // dwLength
+    win_cert[4..6].copy_from_slice(&0x0200u16.to_le_bytes()); // wRevision
+    win_cert[6..8].copy_from_slice(&0x0002u16.to_le_bytes()); // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+    signed_v4.extend_from_slice(&win_cert);
+    signed_v4[checksum_off..checksum_off + 4].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+    signed_v4[sec_dir_off..sec_dir_off + 4].copy_from_slice(&cert_off.to_le_bytes());
+    signed_v4[sec_dir_off + 4..sec_dir_off + 8].copy_from_slice(&32u32.to_le_bytes());
+
+    let signed_path = dir.path().join("SignedSetupV4.exe");
+    fs::write(&signed_path, &signed_v4).unwrap();
+    let parsed_v4 = read_footer_from_path(&signed_path).expect("V4 footer before Authenticode");
+    assert!(
+        verify_v4_footer(&signed_path, &parsed_v4, Some(&ed_pk), Some(&pq_sha)).is_ok(),
+        "PE CheckSum + SecurityDir Authenticode signing must keep V4 signature valid"
+    );
+
+    // Stripped uninstaller from Authenticode-signed setup must zero CheckSum & SecurityDir cleanly
+    let uninst_path = dir.path().join("uninstall.exe");
+    // Write using verify_v4_footer directly on V4? write_stripped_uninstaller uses compile-time pins if release;
+    // verify canonical CheckSum/SecurityDir zeroing when copied by write_stripped_uninstaller in debug mode:
+    if !tauri_custom_installer_core::footer::require_pinned_v3() {
+        write_stripped_uninstaller(&signed_path, &uninst_path).expect("strip V4 uninstaller");
+        let u_bytes = fs::read(&uninst_path).unwrap();
+        assert_eq!(&u_bytes[checksum_off..checksum_off + 4], &[0u8; 4]);
+        assert_eq!(&u_bytes[sec_dir_off..sec_dir_off + 8], &[0u8; 8]);
+        let u_footer = read_footer_from_path(&uninst_path).unwrap();
+        assert!(verify_v4_footer(&uninst_path, &u_footer, Some(&ed_pk), Some(&pq_sha)).is_ok());
+    }
+
+    // Trailing slack byte past WIN_CERTIFICATE must fail closed
+    let mut smuggled = signed_v4.clone();
+    smuggled.push(0x90);
+    let smuggled_path = dir.path().join("SmuggledV4.exe");
+    fs::write(&smuggled_path, &smuggled).unwrap();
+    let smuggled_footer = read_footer_from_path(&smuggled_path).unwrap();
+    let err = verify_v4_footer(&smuggled_path, &smuggled_footer, Some(&ed_pk), Some(&pq_sha))
+        .unwrap_err();
+    assert!(err.starts_with("SECURITY:"), "Unexpected error: {}", err);
+
+    // Unaligned / missing Security Directory with trailing bytes must fail closed
+    let mut raw_trailing = base_v4;
+    raw_trailing.extend_from_slice(b"SLACK_BYTES");
+    let raw_trailing_path = dir.path().join("RawTrailingV4.exe");
+    fs::write(&raw_trailing_path, &raw_trailing).unwrap();
+    let rt_footer = read_footer_from_path(&raw_trailing_path).unwrap();
+    assert!(verify_v4_footer(&raw_trailing_path, &rt_footer, Some(&ed_pk), Some(&pq_sha))
+        .unwrap_err()
+        .starts_with("SECURITY:"));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn safe_fs_blocks_ntfs_hardlinks_without_truncating_target() {
+    let dir = TempDir::new("tci-hardlink");
+    let install_root = dir.path().join("InstallRoot");
+    let outside_dir = dir.path().join("OutsideSecret");
+    fs::create_dir_all(&install_root).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_secret = outside_dir.join("secret.txt");
+    fs::write(&outside_secret, b"TOP_SECRET_INTACT").unwrap();
+    let hardlink_in_root = install_root.join("linked.txt");
+    fs::hard_link(&outside_secret, &hardlink_in_root).unwrap();
+
+    // Every safe_fs primitive must reject nNumberOfLinks > 1 WITHOUT modifying/truncating outside_secret
+    assert!(verify_path_contained_no_reparse(&install_root, &hardlink_in_root)
+        .unwrap_err()
+        .contains("hardlink"));
+    assert!(safe_create_file(&install_root, &hardlink_in_root)
+        .unwrap_err()
+        .contains("hardlink"));
+    assert!(safe_open_read(&install_root, &hardlink_in_root)
+        .unwrap_err()
+        .contains("hardlink"));
+    assert!(safe_remove_file(&install_root, &hardlink_in_root)
+        .unwrap_err()
+        .contains("hardlink"));
+    assert!(atomic_write_file(&hardlink_in_root, b"OVERWRITTEN")
+        .unwrap_err()
+        .contains("hardlink"));
+    assert_eq!(fs::read(&outside_secret).unwrap(), b"TOP_SECRET_INTACT");
+}
+
+#[test]
+fn url_scheme_validation_and_multi_app_ownership_lifecycle() {
+    let _env_guard = DRY_RUN_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Scheme & extension validation
+    assert_eq!(normalize_and_validate_url_scheme("MyApp://").unwrap(), "myapp");
+    assert_eq!(
+        normalize_and_validate_url_scheme("com.acme.game+v2").unwrap(),
+        "com.acme.game+v2"
+    );
+    for bad_scheme in [
+        "",
+        "http",
+        "https://",
+        "file",
+        "javascript",
+        "mailto",
+        "ms-settings",
+        "MS-MSDT",
+        "bad scheme",
+        "1invalid",
+        &"a".repeat(65),
+    ] {
+        assert!(
+            normalize_and_validate_url_scheme(bad_scheme).is_err(),
+            "Expected scheme {:?} to be rejected",
+            bad_scheme
+        );
+    }
+    assert_eq!(normalize_and_validate_file_extension(".myproj").unwrap(), "myproj");
+    for bad_ext in ["exe", ".bat", "ps1", "cmd", "bad..ext", ""] {
+        assert!(normalize_and_validate_file_extension(bad_ext).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+
+        let prev_dry = std::env::var_os("TCI_DRY_RUN");
+        std::env::set_var("TCI_DRY_RUN", "1");
+
+        let scheme = "tci-audit-proto";
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let scheme_reg_path = format!(r"Software\tci-sandbox\Classes\{}", scheme);
+        let _ = hkcu.delete_subkey_all(&scheme_reg_path);
+
+        let dir_a = r"C:\Temp\TciAppA";
+        let dir_b = r"C:\Temp\TciAppB";
+        let opts_a = InstallOptions {
+            app_name: "App A".to_string(),
+            app_id: "com.audit.appa".to_string(),
+            app_version: "1.0.0".to_string(),
+            publisher: "Audit".to_string(),
+            executable_name: "appa.exe".to_string(),
+            install_dir: dir_a.to_string(),
+            install_scope: Some("perUser".to_string()),
+            create_desktop_shortcut: false,
+            create_start_menu_shortcut: false,
+            auto_launch_on_startup: false,
+            launch_after_install: false,
+            add_to_path: Some(false),
+            selected_components: None,
+            onboarding_data: None,
+        };
+        let mut man_a = AppManifest {
+            app_name: "App A".to_string(),
+            app_id: "com.audit.appa".to_string(),
+            version: "1.0.0".to_string(),
+            publisher: "Audit".to_string(),
+            executable_name: "appa.exe".to_string(),
+            url_schemes: vec![scheme.to_string()],
+            ..Default::default()
+        };
+        let snap_a = register_full_installation_with_snapshot(&opts_a, Some(&man_a), 1024).unwrap();
+
+        let opts_b = InstallOptions {
+            app_name: "App B".to_string(),
+            app_id: "com.audit.appb".to_string(),
+            executable_name: "appb.exe".to_string(),
+            install_dir: dir_b.to_string(),
+            ..opts_a.clone()
+        };
+        let man_b = AppManifest {
+            app_name: "App B".to_string(),
+            app_id: "com.audit.appb".to_string(),
+            executable_name: "appb.exe".to_string(),
+            ..man_a.clone()
+        };
+        let snap_b = register_full_installation_with_snapshot(&opts_b, Some(&man_b), 1024).unwrap();
+        assert!(!snap_b.url_schemes[0].created_by_tci);
+        assert_eq!(
+            snap_b.url_schemes[0].previous_owner_app_id.as_deref(),
+            Some("com.audit.appa")
+        );
+
+        // Uninstall A: B must remain intact!
+        restore_and_remove_registry_entries(
+            "com.audit.appa",
+            "App A",
+            Some("perUser"),
+            Some("appa.exe"),
+            &[scheme.to_string()],
+            &[],
+            Some(dir_a),
+            Some(&snap_a),
+        )
+        .unwrap();
+        {
+            let k = hkcu.open_subkey(&scheme_reg_path).expect("App B scheme must stay");
+            let owner: String = k.get_value("TciOwnerAppId").unwrap();
+            assert_eq!(owner, "com.audit.appb");
+            let cmd: String = k.open_subkey(r"shell\open\command").unwrap().get_value("").unwrap();
+            assert_eq!(cmd, r#""C:\Temp\TciAppB\appb.exe" "%1""#);
+        }
+
+        // Uninstall B: App A ownership and command must be cleanly restored
+        restore_and_remove_registry_entries(
+            "com.audit.appb",
+            "App B",
+            Some("perUser"),
+            Some("appb.exe"),
+            &[scheme.to_string()],
+            &[],
+            Some(dir_b),
+            Some(&snap_b),
+        )
+        .unwrap();
+        {
+            let k = hkcu.open_subkey(&scheme_reg_path).expect("App A scheme must restore");
+            let owner: String = k.get_value("TciOwnerAppId").unwrap();
+            assert_eq!(owner, "com.audit.appa");
+            let cmd: String = k.open_subkey(r"shell\open\command").unwrap().get_value("").unwrap();
+            assert_eq!(cmd, r#""C:\Temp\TciAppA\appa.exe" "%1""#);
+        }
+
+        // Uninstall A again: key is removed cleanly
+        restore_and_remove_registry_entries(
+            "com.audit.appa",
+            "App A",
+            Some("perUser"),
+            Some("appa.exe"),
+            &[scheme.to_string()],
+            &[],
+            Some(dir_a),
+            Some(&snap_a),
+        )
+        .unwrap();
+        assert!(hkcu.open_subkey(&scheme_reg_path).is_err());
+
+        man_a.url_schemes.clear();
+        let _ = man_a;
+        match prev_dry {
+            Some(v) => std::env::set_var("TCI_DRY_RUN", v),
+            None => std::env::remove_var("TCI_DRY_RUN"),
+        }
+    }
+}
+
+#[test]
+fn uninstaller_blocks_tampered_manifest_shortcuts_certs_and_schemes() {
+    let dir = TempDir::new("tci-uninst-tamper");
+    let foreign_lnk = dir.path().join("foreign.lnk");
+    fs::write(&foreign_lnk, b"LNK_BYTES").unwrap();
+
+    // remove_shortcuts must never delete .lnk files outside Desktop/Start Menu
+    remove_shortcuts(
+        "UnrelatedApp",
+        None,
+        &[foreign_lnk.to_string_lossy().to_string()],
+    );
+    assert!(foreign_lnk.exists(), "Foreign .lnk outside shell roots must not be deleted");
+
+    let legit_thumb = "aa".repeat(32);
+    let evil_thumb = "bb".repeat(32);
+    let signed_manifest = AppManifest {
+        app_id: "com.acme.app".to_string(),
+        url_schemes: vec!["acme".to_string()],
+        file_associations: vec![FileAssociation {
+            ext: "acme".to_string(),
+            name: "Acme File".to_string(),
+            ..Default::default()
+        }],
+        certificates: vec![CertificateConfig {
+            path: ".tci/certs/pub.cer".to_string(),
+            store: "TrustedPublisher".to_string(),
+            scope: "currentUser".to_string(),
+            sha256_thumbprint: Some(legit_thumb.clone()),
+            remove_on_uninstall: true,
+            allow_root_ca: false,
+        }],
+        ..Default::default()
+    };
+
+    let tampered_certs = vec![
+        InstalledCertificateEntry {
+            sha256_thumbprint: legit_thumb.clone(),
+            store: "TrustedPublisher".to_string(),
+            scope: "currentUser".to_string(),
+            added_by_tci: true,
+            remove_on_uninstall: true,
+        },
+        InstalledCertificateEntry {
+            sha256_thumbprint: evil_thumb,
+            store: "Root".to_string(),
+            scope: "localMachine".to_string(),
+            added_by_tci: true,
+            remove_on_uninstall: true,
+        },
+    ];
+    let filtered_certs = filter_uninstall_certificates(&tampered_certs, Some(&signed_manifest));
+    assert_eq!(filtered_certs.len(), 1);
+    assert_eq!(filtered_certs[0].sha256_thumbprint, legit_thumb);
+
+    let filtered_schemes = filter_uninstall_url_schemes(
+        &["acme".to_string(), "https".to_string(), "evil".to_string()],
+        Some(&signed_manifest),
+    );
+    assert_eq!(filtered_schemes, vec!["acme".to_string()]);
+
+    let filtered_assocs = filter_uninstall_file_associations(
+        &["acme".to_string(), "exe".to_string()],
+        Some(&signed_manifest),
+    );
+    assert_eq!(filtered_assocs, vec!["acme".to_string()]);
+
+    // safe_remove_dir_tree must refuse NTFS junctions inside user data purge
+    #[cfg(target_os = "windows")]
+    {
+        let base = dir.path().join("LocalAppData");
+        let app_data = base.join("AcmeApp");
+        let victim = dir.path().join("VictimData");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"SAFE").unwrap();
+        let junction = app_data.join("linked_cache");
+        create_ntfs_junction(&junction, &victim).expect("create junction");
+        assert!(safe_remove_dir_tree(&base, &app_data).is_err());
+        assert!(victim.join("keep.txt").exists());
+    }
+}
+
+#[test]
+fn archive_file_dir_case_collision_and_conin_rejected() {
+    let _cancel_guard = EXTRACTION_CANCEL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("tci-file-dir-collide");
+
+    assert!(sanitize_archive_entry_path("CONIN$").is_none());
+    assert!(sanitize_archive_entry_path("sub/CONOUT$.txt").is_none());
+
+    let mut zip_buf = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.add_directory("Assets/", opts).unwrap();
+        zw.start_file("assets", opts).unwrap();
+        zw.write_all(b"COLLIDING_FILE").unwrap();
+        zw.finish().unwrap();
+    }
+    let err = extract_payload_staged(Cursor::new(zip_buf), &dir.path().join("out"), None, |_| {})
+        .err()
+        .expect("File/directory case collision in ZIP must fail");
+    assert!(err.contains("case collision"), "Unexpected error: {}", err);
+}
+
+#[test]
+fn root_ca_disabled_without_feature_flag_and_wrapper_defaults_false() {
+    let dir = TempDir::new("tci-root-ca-gate");
+    let cert_path = dir.path().join("ca.cer");
+    let der: Vec<u8> = [0x30u8, 0x22u8, 0x02u8].repeat(12);
+    fs::write(&cert_path, &der).unwrap();
+    let hex: String = Sha256::digest(&der)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+
+    // Legacy wrapper must always refuse Root store
+    let wrapper_err =
+        install_certificate_file(dir.path(), "ca.cer", "Root", "currentUser", Some(&hex))
+            .unwrap_err();
+    assert!(wrapper_err.starts_with("SECURITY:"));
+
+    // Without `root-ca-install` feature, even allow_root_ca=true must fail closed
+    #[cfg(not(feature = "root-ca-install"))]
+    {
+        let gate_err = install_certificate_file_with_policy(
+            dir.path(),
+            "ca.cer",
+            "Root",
+            "currentUser",
+            Some(&hex),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(gate_err.contains("root-ca-install"));
+    }
 }

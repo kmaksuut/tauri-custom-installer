@@ -412,6 +412,308 @@ pub fn validate_install_path(path: String, required_bytes: Option<u64>) -> PathV
     validate_path(&path, req)
 }
 
+#[cfg(target_os = "windows")]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"', '\n', '\r']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Spawns a child process at medium integrity using the desktop Explorer shell token
+/// so elevated installer GUIs never launch user apps, browsers, or Explorer dialogs elevated.
+#[cfg(target_os = "windows")]
+pub fn spawn_de_elevated_process(
+    exe_path: &Path,
+    args: &[String],
+    current_dir: Option<&Path>,
+) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessWithTokenW, OpenProcess, OpenProcessToken, CREATE_UNICODE_ENVIRONMENT,
+        LOGON_WITH_PROFILE, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    let to_wide = |s: &OsStr| -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_wide().collect();
+        v.push(0);
+        v
+    };
+
+    unsafe {
+        let shell_hwnd = GetShellWindow();
+        if shell_hwnd.is_null() {
+            return Err(
+                "DEELEVATION_UNAVAILABLE: No interactive desktop shell found to de-elevate child process."
+                    .to_string(),
+            );
+        }
+        let mut shell_pid: u32 = 0;
+        GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
+        if shell_pid == 0 {
+            return Err("DEELEVATION_UNAVAILABLE: Could not resolve desktop shell PID.".to_string());
+        }
+
+        let shell_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, shell_pid);
+        if shell_proc.is_null() {
+            let err = GetLastError();
+            return Err(format!(
+                "DEELEVATION_UNAVAILABLE: Failed opening desktop shell process (Win32 error {}).",
+                err
+            ));
+        }
+
+        let mut shell_token: HANDLE = std::ptr::null_mut();
+        let ok_tok = OpenProcessToken(shell_proc, TOKEN_DUPLICATE, &mut shell_token);
+        let tok_err = if ok_tok == 0 { GetLastError() } else { 0 };
+        CloseHandle(shell_proc);
+        if ok_tok == 0 || shell_token.is_null() {
+            return Err(format!(
+                "DEELEVATION_UNAVAILABLE: Failed opening desktop shell token (Win32 error {}).",
+                tok_err
+            ));
+        }
+
+        let mut primary_token: HANDLE = std::ptr::null_mut();
+        let desired_access = TOKEN_QUERY
+            | TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+        let ok_dup = DuplicateTokenEx(
+            shell_token,
+            desired_access,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary_token,
+        );
+        let dup_err = if ok_dup == 0 { GetLastError() } else { 0 };
+        CloseHandle(shell_token);
+        if ok_dup == 0 || primary_token.is_null() {
+            return Err(format!(
+                "DEELEVATION_UNAVAILABLE: Failed duplicating shell token (Win32 error {}).",
+                dup_err
+            ));
+        }
+
+        // Build sorted UTF-16 environment block excluding elevated WEBVIEW2_USER_DATA_FOLDER
+        let mut env_pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(k, _)| {
+                !k.to_string_lossy()
+                    .eq_ignore_ascii_case("WEBVIEW2_USER_DATA_FOLDER")
+            })
+            .collect();
+        env_pairs.sort_by(|a, b| {
+            a.0.to_string_lossy()
+                .to_ascii_uppercase()
+                .cmp(&b.0.to_string_lossy().to_ascii_uppercase())
+        });
+        let mut env_block: Vec<u16> = Vec::new();
+        for (k, v) in env_pairs {
+            env_block.extend(k.encode_wide());
+            env_block.push(b'=' as u16);
+            env_block.extend(v.encode_wide());
+            env_block.push(0);
+        }
+        env_block.push(0);
+
+        let exe_str = exe_path.to_string_lossy();
+        let mut cmd_parts = vec![quote_windows_arg(&exe_str)];
+        for a in args {
+            cmd_parts.push(quote_windows_arg(a));
+        }
+        let cmd_str = cmd_parts.join(" ");
+        let mut cmd_wide = to_wide(OsStr::new(&cmd_str));
+        let exe_wide = to_wide(exe_path.as_os_str());
+        let cwd_wide = current_dir.map(|d| to_wide(d.as_os_str()));
+        let cwd_ptr = cwd_wide
+            .as_ref()
+            .map(|w| w.as_ptr())
+            .unwrap_or(std::ptr::null());
+
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        let ok_spawn = CreateProcessWithTokenW(
+            primary_token,
+            LOGON_WITH_PROFILE,
+            exe_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const core::ffi::c_void,
+            cwd_ptr,
+            &si,
+            &mut pi,
+        );
+        let spawn_err = if ok_spawn == 0 { GetLastError() } else { 0 };
+        CloseHandle(primary_token);
+
+        if ok_spawn == 0 {
+            return Err(format!(
+                "DEELEVATION_FAILED: CreateProcessWithTokenW failed (Win32 error {}).",
+                spawn_err
+            ));
+        }
+        if !pi.hThread.is_null() {
+            CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.is_null() {
+            CloseHandle(pi.hProcess);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_de_elevated(initial_path: Option<&str>) -> Result<Option<String>, String> {
+    use std::ffi::OsStr;
+    use std::io::Read;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS_FLAG: u32 = 0x0000_0008;
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Failed locating current executable: {}", e))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pipe_name = format!(r"\\.\pipe\tci-picker-{}-{}", std::process::id(), nonce);
+    let pipe_wide: Vec<u16> = OsStr::new(&pipe_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // Allow SYSTEM, Administrators, and Interactive User (medium-integrity picker) write access
+    let sddl_w: Vec<u16> = OsStr::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GW;;;IU)")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok_sd = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok_sd == 0 || sd.is_null() {
+        return Err("Failed creating named pipe security descriptor for folder picker.".to_string());
+    }
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let h_pipe = unsafe {
+        CreateNamedPipeW(
+            pipe_wide.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS_FLAG,
+            1,
+            4096,
+            4096,
+            0,
+            &sa,
+        )
+    };
+    unsafe {
+        LocalFree(sd as _);
+    }
+    if h_pipe.is_null() || h_pipe == INVALID_HANDLE_VALUE {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "Failed creating folder picker pipe (Win32 error {}).",
+            err
+        ));
+    }
+
+    let mut worker_args = vec!["--pick-folder-pipe".to_string(), pipe_name];
+    if let Some(init) = initial_path {
+        worker_args.push(init.to_string());
+    }
+
+    if let Err(e) = spawn_de_elevated_process(&current_exe, &worker_args, None) {
+        unsafe {
+            CloseHandle(h_pipe);
+        }
+        return Err(format!(
+            "ELEVATED_DIALOG_BLOCKED: Cannot open folder picker while elevated ({}). Enter the installation path directly.",
+            e
+        ));
+    }
+
+    let connected = unsafe { ConnectNamedPipe(h_pipe, std::ptr::null_mut()) };
+    if connected == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_PIPE_CONNECTED {
+            unsafe {
+                CloseHandle(h_pipe);
+            }
+            return Err(format!(
+                "Failed waiting for de-elevated folder picker (Win32 error {}).",
+                err
+            ));
+        }
+    }
+
+    let mut pipe_file = unsafe { std::fs::File::from_raw_handle(h_pipe as RawHandle) };
+    let mut buf = Vec::new();
+    let _ = (&mut pipe_file).take(4096).read_to_end(&mut buf);
+    let selected = String::from_utf8_lossy(&buf).trim().to_string();
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
+    }
+}
+
 #[tauri::command]
 pub async fn select_folder(
     initial_path: Option<String>,
@@ -426,6 +728,13 @@ pub async fn select_folder(
         }
     }
     let manifest = resolve_manifest(app_name.as_deref(), None, None);
+    #[cfg(target_os = "windows")]
+    let picked = if is_process_elevated() {
+        pick_folder_de_elevated(initial_path.as_deref())?
+    } else {
+        pick_folder_dialog(initial_path.as_deref())?
+    };
+    #[cfg(not(target_os = "windows"))]
     let picked = pick_folder_dialog(initial_path.as_deref())?;
     Ok(picked.map(|raw| {
         let normalized = normalize_selected_folder(Path::new(&raw), &manifest.app_name);
@@ -1286,18 +1595,25 @@ pub fn launch_installed_app(_executable_path: Option<String>) -> Result<(), Stri
     let resolved_path = install_dir.join(&manifest.executable_name);
     let exe_lock = lock_verified_executable(&install_dir, &resolved_path)?;
 
-    let mut cmd = std::process::Command::new(exe_lock.path());
-    cmd.current_dir(&install_dir);
-
+    let mut launch_args: Vec<String> = Vec::new();
     let onboarding_file = install_dir.join(".tci").join("onboarding.json");
     if onboarding_file.exists()
         && verify_path_contained_no_reparse(&install_dir, &onboarding_file).is_ok()
     {
-        cmd.arg(format!(
+        launch_args.push(format!(
             "--tci-onboarding={}",
             onboarding_file.to_string_lossy()
         ));
     }
+
+    #[cfg(target_os = "windows")]
+    if is_process_elevated() {
+        return spawn_de_elevated_process(exe_lock.path(), &launch_args, Some(&install_dir));
+    }
+
+    let mut cmd = std::process::Command::new(exe_lock.path());
+    cmd.current_dir(&install_dir);
+    cmd.args(&launch_args);
 
     cmd.spawn()
         .map_err(|e| format!("Failed to launch application: {}", e))?;
@@ -1327,6 +1643,15 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = validate_external_url(&url)?;
     #[cfg(target_os = "windows")]
     {
+        if is_process_elevated() {
+            let windir = std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let explorer = windir.join("explorer.exe");
+            return spawn_de_elevated_process(&explorer, &[trimmed.to_string()], None);
+        }
+
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 

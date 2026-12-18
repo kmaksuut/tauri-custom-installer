@@ -110,6 +110,34 @@ fn handle_raw_final_path(handle: &OwnedHandle) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
+fn is_transient_av_lock_error(win32_err: u32) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(win32_err, 5 | 32 | 33)
+}
+
+#[cfg(target_os = "windows")]
+fn retry_on_av_lock<T, F>(mut op: F) -> Result<T, (u32, String)>
+where
+    F: FnMut() -> Result<T, (u32, String)>,
+{
+    const BACKOFF_MS: [u64; 5] = [25, 50, 100, 200, 400];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err((code, msg)) => {
+                if attempt < BACKOFF_MS.len() && is_transient_av_lock_error(code) {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err((code, msg));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn open_no_follow_handle(path: &Path, desired_access: u32) -> Result<OwnedHandle, String> {
     use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -118,29 +146,32 @@ fn open_no_follow_handle(path: &Path, desired_access: u32) -> Result<OwnedHandle
     };
 
     let wide = to_wide_null(path);
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            desired_access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        let err = unsafe { GetLastError() };
-        return Err(format!(
-            "Failed to open handle for {:?} (Win32 error {})",
-            path, err
-        ));
-    }
-    Ok(OwnedHandle(handle))
+    retry_on_av_lock(|| {
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            return Err((
+                err,
+                format!("Failed to open handle for {:?} (Win32 error {})", path, err),
+            ));
+        }
+        Ok(OwnedHandle(handle))
+    })
+    .map_err(|(_, msg)| msg)
 }
 
 #[cfg(target_os = "windows")]
-fn handle_file_attributes(handle: &OwnedHandle) -> Result<u32, String> {
+fn handle_file_info(handle: &OwnedHandle) -> Result<(u32, u32), String> {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -155,7 +186,7 @@ fn handle_file_attributes(handle: &OwnedHandle) -> Result<u32, String> {
             err
         ));
     }
-    Ok(info.dwFileAttributes)
+    Ok((info.dwFileAttributes, info.nNumberOfLinks))
 }
 
 #[cfg(target_os = "windows")]
@@ -170,12 +201,18 @@ fn verify_handle_contained(root_final: &str, target_handle: &OwnedHandle, expect
     const FILE_ATTRIBUTE_REPARSE_POINT_FLAG: u32 = 0x0400;
     const FILE_ATTRIBUTE_DIRECTORY_FLAG: u32 = 0x0010;
 
-    let attrs = handle_file_attributes(target_handle)?;
+    let (attrs, n_links) = handle_file_info(target_handle)?;
     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT_FLAG) != 0 {
         return Err("SECURITY: Target is a reparse point / NTFS junction.".to_string());
     }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY_FLAG) != 0;
+    if !is_dir && n_links > 1 {
+        return Err(format!(
+            "SECURITY: Target file has multiple hardlinks (nNumberOfLinks = {}).",
+            n_links
+        ));
+    }
     if let Some(must_be_dir) = expect_dir {
-        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY_FLAG) != 0;
         if is_dir != must_be_dir {
             return Err(format!(
                 "SECURITY: Unexpected target file type (expected directory={}).",
@@ -222,7 +259,7 @@ pub fn verify_path_contained_no_reparse(root: &Path, target: &Path) -> Result<()
     {
         if root.exists() && (target.exists() || fs::symlink_metadata(target).is_ok()) {
             let root_handle = open_no_follow_handle(root, 0)?;
-            let root_attrs = handle_file_attributes(&root_handle)?;
+            let (root_attrs, _) = handle_file_info(&root_handle)?;
             if (root_attrs & 0x0400) != 0 {
                 return Err("SECURITY: Root handle is a reparse point.".to_string());
             }
@@ -277,21 +314,25 @@ pub fn safe_remove_file(root: &Path, target: &Path) -> Result<bool, String> {
         verify_handle_contained(&root_final, &handle, Some(false))?;
 
         let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                handle.0,
-                FileDispositionInfo,
-                &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
-                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "Failed to mark {:?} for safe deletion (Win32 error {})",
-                target, err
-            ));
-        }
+        retry_on_av_lock(|| {
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FileDispositionInfo,
+                    &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err((
+                    err,
+                    format!("Failed to mark {:?} for safe deletion (Win32 error {})", target, err),
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)?;
         Ok(true)
     }
 
@@ -331,21 +372,28 @@ pub fn safe_remove_empty_dir(root: &Path, target: &Path) -> Result<bool, String>
         verify_handle_contained(&root_final, &handle, Some(true))?;
 
         let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                handle.0,
-                FileDispositionInfo,
-                &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
-                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "Failed to mark directory {:?} for safe deletion (Win32 error {})",
-                target, err
-            ));
-        }
+        retry_on_av_lock(|| {
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FileDispositionInfo,
+                    &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err((
+                    err,
+                    format!(
+                        "Failed to mark directory {:?} for safe deletion (Win32 error {})",
+                        target, err
+                    ),
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)?;
         Ok(true)
     }
 
@@ -357,6 +405,89 @@ pub fn safe_remove_empty_dir(root: &Path, target: &Path) -> Result<bool, String>
         fs::remove_dir(target)
             .map_err(|e| format!("Failed removing empty directory {:?}: {}", target, e))?;
         Ok(true)
+    }
+}
+
+/// Safely deletes an empty directory `dir` itself via a reparse-safe handle (`FileDispositionInfo`).
+pub fn safe_remove_dir_self(dir: &Path) -> Result<bool, String> {
+    if fs::symlink_metadata(dir).is_err() {
+        return Ok(false);
+    }
+    if is_reparse_point(dir) {
+        return Err(format!(
+            "SECURITY: Refusing to delete reparse point directory {:?}.",
+            dir
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        };
+
+        const DELETE_ACCESS: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+
+        let handle = open_no_follow_handle(dir, DELETE_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)?;
+        let (attrs, _) = handle_file_info(&handle)?;
+        if (attrs & 0x0400) != 0 {
+            return Err(format!(
+                "SECURITY: Refusing to delete reparse point directory {:?}.",
+                dir
+            ));
+        }
+        if (attrs & 0x0010) == 0 {
+            return Err(format!("SECURITY: Target {:?} is not a directory.", dir));
+        }
+
+        let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        retry_on_av_lock(|| {
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FileDispositionInfo,
+                    &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                    std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err((
+                    err,
+                    format!(
+                        "Failed to mark directory {:?} for safe deletion (Win32 error {})",
+                        dir, err
+                    ),
+                ));
+            }
+            Ok(())
+        })
+        .map_err(|(_, msg)| msg)?;
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::remove_dir(dir).map_err(|e| format!("Failed removing directory {:?}: {}", dir, e))?;
+        Ok(true)
+    }
+}
+
+/// Schedules a file or directory for deletion on the next Windows reboot via `MOVEFILE_DELAY_UNTIL_REBOOT`.
+pub fn schedule_delete_on_reboot(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+        let wide = to_wide_null(path);
+        unsafe {
+            let _ = MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
     }
 }
 
@@ -398,29 +529,159 @@ pub fn safe_remove_dir_tree(root: &Path, dir: &Path) -> Result<(), String> {
     }
 
     if dir == root {
-        if is_reparse_point(dir) {
-            return Err(format!(
-                "SECURITY: Refusing to delete reparse point directory {:?}.",
-                dir
-            ));
-        }
-        fs::remove_dir(dir)
-            .map_err(|e| format!("Failed removing root directory {:?}: {}", dir, e))?;
+        let _ = safe_remove_dir_self(dir)?;
     } else {
         let _ = safe_remove_empty_dir(root, dir)?;
     }
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` via a sibling temporary file, `sync_all`, and atomic replace.
+/// Atomically replaces `target` with `tmp_path` inside `root` via handle-based `FileRenameInfo`
+/// (with `MoveFileExW` fallback and bounded AV-lock retry), verifying `target` is neither a
+/// reparse point nor a multi-link hardlink before replacing.
+pub fn safe_replace_file_from_temp(root: &Path, tmp_path: &Path, target: &Path) -> Result<(), String> {
+    if is_reparse_point(root) {
+        return Err(format!(
+            "SECURITY: Refusing replace inside reparse point directory {:?}.",
+            root
+        ));
+    }
+    if has_reparse_ancestor(root, target) || is_reparse_point(target) {
+        return Err(format!(
+            "SECURITY: Refusing replace of reparse point {:?}.",
+            target
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileRenameInfo, MoveFileExW, SetFileInformationByHandle, FILE_RENAME_INFO,
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        const DELETE_ACCESS: u32 = 0x0001_0000;
+        const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+
+        let root_handle = open_no_follow_handle(root, 0)?;
+        let (root_attrs, _) = handle_file_info(&root_handle)?;
+        if (root_attrs & 0x0400) != 0 {
+            return Err("SECURITY: Root directory handle is a reparse point.".to_string());
+        }
+        let root_final = handle_final_path(&root_handle)?;
+
+        if fs::symlink_metadata(target).is_ok() {
+            let target_h = open_no_follow_handle(target, FILE_READ_ATTRIBUTES_ACCESS)?;
+            verify_handle_contained(&root_final, &target_h, Some(false))?;
+        }
+
+        let tmp_handle = open_no_follow_handle(tmp_path, DELETE_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)?;
+        verify_handle_contained(&root_final, &tmp_handle, Some(false))?;
+
+        let target_canon = if let Some(p) = target.parent() {
+            let p_handle = open_no_follow_handle(p, 0)?;
+            let p_final = handle_raw_final_path(&p_handle)?;
+            let file_name = target
+                .file_name()
+                .ok_or_else(|| format!("Invalid target filename {:?}", target))?;
+            PathBuf::from(p_final).join(file_name)
+        } else {
+            target.to_path_buf()
+        };
+
+        let target_w: Vec<u16> = target_canon.as_os_str().encode_wide().collect();
+        let file_name_bytes = target_w
+            .len()
+            .checked_mul(2)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| "Target filename too long for FileRenameInfo.".to_string())?;
+        let header_size = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
+        let total_bytes = header_size + target_w.len() * 2 + 2;
+        let words = total_bytes.div_ceil(std::mem::size_of::<usize>());
+        let mut backing = vec![0usize; words];
+        let info_ptr = backing.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        unsafe {
+            (*info_ptr).Anonymous.ReplaceIfExists = 1;
+            (*info_ptr).RootDirectory = std::ptr::null_mut();
+            (*info_ptr).FileNameLength = file_name_bytes;
+            let dst_slice = std::slice::from_raw_parts_mut(
+                (*info_ptr).FileName.as_mut_ptr(),
+                target_w.len() + 1,
+            );
+            dst_slice[..target_w.len()].copy_from_slice(&target_w);
+            dst_slice[target_w.len()] = 0;
+        }
+
+        let rename_res = retry_on_av_lock(|| {
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    tmp_handle.0,
+                    FileRenameInfo,
+                    info_ptr as *const core::ffi::c_void,
+                    total_bytes as u32,
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err((
+                    err,
+                    format!("FileRenameInfo failed for {:?} (Win32 error {})", target, err),
+                ));
+            }
+            Ok(())
+        });
+
+        match rename_res {
+            Ok(()) => Ok(()),
+            Err((err, msg)) => {
+                // ERROR_NOT_SUPPORTED (50) or ERROR_INVALID_PARAMETER (87) fallback to MoveFileExW
+                if err == 50 || err == 87 || err == 1 {
+                    drop(tmp_handle);
+                    let src_w = to_wide_null(tmp_path);
+                    let dst_w = to_wide_null(target);
+                    retry_on_av_lock(|| {
+                        let ok = unsafe {
+                            MoveFileExW(
+                                src_w.as_ptr(),
+                                dst_w.as_ptr(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                            )
+                        };
+                        if ok == 0 {
+                            let e2 = unsafe { GetLastError() };
+                            return Err((
+                                e2,
+                                format!("Atomic replace failed for {:?} (Win32 error {})", target, e2),
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|(_, m)| m)
+                } else {
+                    Err(msg)
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(tmp_path, target)
+            .map_err(|e| format!("Atomic rename failed for {:?}: {}", target, e))
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temporary file, `sync_all`, and handle-verified atomic replace.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("Invalid target file path {:?}: missing parent.", path))?;
-    if is_reparse_point(parent) {
+    if is_reparse_point(parent) || is_reparse_point(path) {
         return Err(format!(
-            "SECURITY: Refusing atomic write inside reparse point directory {:?}.",
-            parent
+            "SECURITY: Refusing atomic write inside/through reparse point {:?}.",
+            path
         ));
     }
     fs::create_dir_all(parent)
@@ -464,41 +725,11 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::Foundation::GetLastError;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let src_w = to_wide_null(&tmp_path);
-        let dst_w = to_wide_null(path);
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Atomic replace failed for {:?} (Win32 error {})",
-                path, err
-            ));
-        }
-        Ok(())
+    if let Err(e) = safe_replace_file_from_temp(parent, &tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Atomic rename failed for {:?}: {}", path, e));
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Atomically creates a new directory with a restricted DACL (and fails if it already exists)
@@ -567,7 +798,7 @@ pub fn create_restricted_directory(path: &Path, admin_only: bool) -> Result<(), 
         }
 
         let handle = open_no_follow_handle(path, 0)?;
-        let attrs = handle_file_attributes(&handle)?;
+        let (attrs, _) = handle_file_info(&handle)?;
         if (attrs & 0x0400) != 0 || (attrs & 0x0010) == 0 {
             return Err(format!(
                 "SECURITY: Newly created directory {:?} failed handle verification.",
@@ -617,7 +848,7 @@ pub fn safe_create_dir_all(root: &Path, target: &Path) -> Result<Vec<PathBuf>, S
     #[cfg(target_os = "windows")]
     let root_final = {
         let root_handle = open_no_follow_handle(root, 0)?;
-        let attrs = handle_file_attributes(&root_handle)?;
+        let (attrs, _) = handle_file_info(&root_handle)?;
         if (attrs & 0x0400) != 0 || (attrs & 0x0010) == 0 {
             return Err(format!("SECURITY: Invalid root directory {:?}.", root));
         }
@@ -650,8 +881,9 @@ pub fn safe_create_dir_all(root: &Path, target: &Path) -> Result<Vec<PathBuf>, S
     Ok(newly_created)
 }
 
-/// Opens/creates a regular file strictly inside `root` without following reparse points,
-/// verifying the opened Win32 handle's final path BEFORE returning the `File`.
+/// Opens/creates a regular file strictly inside `root` without following reparse points or
+/// overwriting hardlinks (`nNumberOfLinks > 1`), verifying the opened Win32 handle's final path
+/// BEFORE returning the `File`. Never uses `CREATE_ALWAYS` on an existing target.
 pub fn safe_create_file(root: &Path, target: &Path) -> Result<File, String> {
     if !target.starts_with(root) {
         return Err(format!(
@@ -671,36 +903,90 @@ pub fn safe_create_file(root: &Path, target: &Path) -> Result<File, String> {
         use std::os::windows::io::{FromRawHandle, RawHandle};
         use windows_sys::Win32::Foundation::{GetLastError, GENERIC_WRITE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FileDispositionInfo, SetFileInformationByHandle, CREATE_ALWAYS,
+            CreateFileW, FileDispositionInfo, SetFileInformationByHandle, CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_SHARE_READ,
         };
 
         const DELETE_ACCESS: u32 = 0x0001_0000;
         const FILE_READ_ATTRIBUTES_ACCESS: u32 = 0x0000_0080;
+        const ERROR_FILE_EXISTS: u32 = 80;
+        const ERROR_ALREADY_EXISTS: u32 = 183;
 
         let root_handle = open_no_follow_handle(root, 0)?;
         let root_final = handle_final_path(&root_handle)?;
-
         let wide = to_wide_null(target);
-        let raw_handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES_ACCESS | DELETE_ACCESS,
-                FILE_SHARE_READ,
-                std::ptr::null(),
-                CREATE_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+
+        let raw_handle = retry_on_av_lock(|| {
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_WRITE | FILE_READ_ATTRIBUTES_ACCESS | DELETE_ACCESS,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !h.is_null() && h != INVALID_HANDLE_VALUE {
+                return Ok(h);
+            }
             let err = unsafe { GetLastError() };
-            return Err(format!(
-                "Failed to safely create file {:?} (Win32 error {})",
-                target, err
-            ));
-        }
+            if err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS {
+                let existing = open_no_follow_handle(target, DELETE_ACCESS | FILE_READ_ATTRIBUTES_ACCESS)
+                    .map_err(|msg| (err, msg))?;
+                verify_handle_contained(&root_final, &existing, Some(false))
+                    .map_err(|msg| (0u32, msg))?;
+
+                let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                let ok_del = unsafe {
+                    SetFileInformationByHandle(
+                        existing.0,
+                        FileDispositionInfo,
+                        &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+                        std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                };
+                if ok_del == 0 {
+                    let del_err = unsafe { GetLastError() };
+                    return Err((
+                        del_err,
+                        format!(
+                            "Failed replacing existing file {:?} safely (Win32 error {})",
+                            target, del_err
+                        ),
+                    ));
+                }
+                drop(existing);
+
+                let h2 = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        GENERIC_WRITE | FILE_READ_ATTRIBUTES_ACCESS | DELETE_ACCESS,
+                        FILE_SHARE_READ,
+                        std::ptr::null(),
+                        CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if !h2.is_null() && h2 != INVALID_HANDLE_VALUE {
+                    return Ok(h2);
+                }
+                let err2 = unsafe { GetLastError() };
+                return Err((
+                    err2,
+                    format!("Failed to safely create file {:?} (Win32 error {})", target, err2),
+                ));
+            }
+            Err((
+                err,
+                format!("Failed to safely create file {:?} (Win32 error {})", target, err),
+            ))
+        })
+        .map_err(|(_, msg)| msg)?;
+
         let owned = OwnedHandle(raw_handle);
         if let Err(err) = verify_handle_contained(&root_final, &owned, Some(false)) {
             let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
@@ -757,24 +1043,28 @@ pub fn safe_open_read(root: &Path, target: &Path) -> Result<File, String> {
         let root_final = handle_final_path(&root_handle)?;
 
         let wide = to_wide_null(target);
-        let raw_handle = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | FILE_READ_ATTRIBUTES_ACCESS,
-                FILE_SHARE_READ,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "Failed to safely open file {:?} (Win32 error {})",
-                target, err
-            ));
-        }
+        let raw_handle = retry_on_av_lock(|| {
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | FILE_READ_ATTRIBUTES_ACCESS,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                let err = unsafe { GetLastError() };
+                return Err((
+                    err,
+                    format!("Failed to safely open file {:?} (Win32 error {})", target, err),
+                ));
+            }
+            Ok(h)
+        })
+        .map_err(|(_, msg)| msg)?;
         let owned = OwnedHandle(raw_handle);
         verify_handle_contained(&root_final, &owned, Some(false))?;
 

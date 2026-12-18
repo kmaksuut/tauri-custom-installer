@@ -8,8 +8,8 @@ use crate::models::{InstalledCertificateEntry, RegistrySnapshot};
 use crate::registry::restore_and_remove_registry_entries;
 use crate::safe_fs::{
     atomic_write_file, create_restricted_directory, is_reparse_point, safe_create_dir_all,
-    safe_create_file, safe_open_read, safe_remove_dir_tree, safe_remove_empty_dir,
-    safe_remove_file, verify_path_contained_no_reparse,
+    safe_create_file, safe_open_read, safe_remove_dir_self, safe_remove_dir_tree,
+    safe_remove_empty_dir, safe_remove_file, verify_path_contained_no_reparse,
 };
 
 #[derive(Debug, Clone)]
@@ -375,15 +375,17 @@ impl InstallTransaction {
                 }
                 TxUndoOp::RemoveExternalFile(path) => {
                     if fs::symlink_metadata(&path).is_ok() {
-                        if is_reparse_point(&path) {
+                        if let Some(parent) = path.parent() {
+                            if let Err(e) = safe_remove_file(parent, &path) {
+                                report
+                                    .failures
+                                    .push(format!("Failed removing external file {:?}: {}", path, e));
+                            }
+                        } else {
                             report.failures.push(format!(
-                                "SECURITY: Refused deleting reparse point external file {:?}.",
+                                "SECURITY: Refused deleting external file {:?} without parent root.",
                                 path
                             ));
-                        } else if let Err(e) = fs::remove_file(&path) {
-                            report
-                                .failures
-                                .push(format!("Failed removing external file {:?}: {}", path, e));
                         }
                     }
                 }
@@ -524,7 +526,7 @@ impl InstallTransaction {
             && self.target_dir.exists()
             && !is_reparse_point(&self.target_dir)
         {
-            let _ = fs::remove_dir(&self.target_dir);
+            let _ = safe_remove_dir_self(&self.target_dir);
         }
 
         report

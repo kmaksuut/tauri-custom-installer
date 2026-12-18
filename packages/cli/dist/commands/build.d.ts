@@ -5,6 +5,7 @@ export interface BuildOptions {
     skipAppBuild?: boolean;
     arch?: string;
     sign?: boolean;
+    requireAuthenticode?: boolean;
     dryRun?: boolean;
     autoKeygen?: boolean;
     hybrid?: boolean;
@@ -23,3 +24,4 @@ export declare function resolveTauriUpdaterSignature(setupExePath: string, cwd: 
 export declare function syncAppIconsToInstaller(cwd: string, installerDir: string): boolean;
 export declare function runBuild(options: BuildOptions): Promise<void>;
 export declare function resolveOrBuildRuntimeExecutable(_cwd: string, installerDir: string, appConfig: AppConfig, isRelease: boolean, pinnedPubkeyHex?: string, pinnedPqPubkeySha256Hex?: string): Promise<string>;
+export declare function signExecutableIfConfigured(cwd: string, exePath: string, appConfig: AppConfig): Promise<string>;

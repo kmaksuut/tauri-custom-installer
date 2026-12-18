@@ -272,7 +272,9 @@ pub struct FileAssociationSnapshot {
 #[serde(default)]
 pub struct UrlSchemeSnapshot {
     pub scheme: String,
+    pub hive: String,
     pub created_by_tci: bool,
+    pub previous_owner_app_id: Option<String>,
     pub previous_default: Option<String>,
     pub previous_command: Option<String>,
     pub previous_icon: Option<String>,

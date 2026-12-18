@@ -71,6 +71,7 @@ export interface TciUserConfig {
     timestampUrl?: string;
     pfxPath?: string;
     passwordEnv?: string;
+    requireAuthenticode?: boolean;
     ed25519PrivateKeyPath?: string;
     ed25519PrivateKeyEnv?: string;
     ed25519PublicKeyHex?: string;
@@ -117,6 +118,7 @@ export interface AppConfig {
   timestampUrl?: string;
   signPfxPath?: string;
   signPasswordEnv?: string;
+  requireAuthenticode?: boolean;
   ed25519PrivateKeyPath?: string;
   ed25519PrivateKeyEnv?: string;
   ed25519PublicKeyHex?: string;
@@ -362,6 +364,7 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   let timestampUrl: string | undefined;
   let signPfxPath: string | undefined;
   let signPasswordEnv: string | undefined;
+  let requireAuthenticode = false;
   let ed25519PrivateKeyPath: string | undefined;
   let ed25519PrivateKeyEnv: string | undefined;
   let ed25519PublicKeyHex: string | undefined;
@@ -505,6 +508,9 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
   if (userConfig.sign?.timestampUrl) timestampUrl = userConfig.sign.timestampUrl;
   if (userConfig.sign?.pfxPath) signPfxPath = userConfig.sign.pfxPath;
   if (userConfig.sign?.passwordEnv) signPasswordEnv = userConfig.sign.passwordEnv;
+  if (userConfig.sign?.requireAuthenticode) {
+    requireAuthenticode = Boolean(userConfig.sign.requireAuthenticode);
+  }
   if (userConfig.sign?.ed25519PrivateKeyPath) {
     ed25519PrivateKeyPath = userConfig.sign.ed25519PrivateKeyPath;
   }
@@ -579,6 +585,7 @@ export function detectAppConfig(cwd: string = process.cwd()): AppConfig {
     timestampUrl,
     signPfxPath,
     signPasswordEnv,
+    requireAuthenticode,
     ed25519PrivateKeyPath,
     ed25519PrivateKeyEnv,
     ed25519PublicKeyHex,

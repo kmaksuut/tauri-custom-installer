@@ -84,6 +84,17 @@ jobs:
       - name: Run Rust Core Tests
         run: cargo test --package tauri-custom-installer-core
 
+      - name: Run Clippy Linter
+        run: cargo clippy --package tauri-custom-installer-core --package tci-runtime --all-targets -- -D warnings
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-audit
+
+      - name: Rust Cargo Security Audit
+        run: cargo audit
+
       - name: Install Workspace Dependencies (Frozen Lockfile)
         run: bun install --frozen-lockfile
 
@@ -145,6 +156,31 @@ jobs:
           cargo build --release --package tci-runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "has_runtime=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Authenticode Sign & Verify Runtime Binary (Optional)
+        if: steps.build_runtime.outputs.has_runtime == 'true' && env.AUTHENTICODE_PFX_BASE64 != ''
+        shell: pwsh
+        env:
+          AUTHENTICODE_PFX_BASE64: ${{ secrets.AUTHENTICODE_PFX_BASE64 }}
+          AUTHENTICODE_PFX_PASSWORD: ${{ secrets.AUTHENTICODE_PFX_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "tci-authenticode.pfx"
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:AUTHENTICODE_PFX_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            $signArgs = @("sign", "/f", $pfxPath)
+            if (-not [string]::IsNullOrEmpty($env:AUTHENTICODE_PFX_PASSWORD)) {
+              $signArgs += @("/p", $env:AUTHENTICODE_PFX_PASSWORD)
+            }
+            $signArgs += @("/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "target/release/tci-runtime.exe")
+            & $signtool @signArgs
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            & $signtool verify /pa "target/release/tci-runtime.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify /pa failed with exit code $LASTEXITCODE" }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Build Packages & Bundle Prebuilt Runtime
         shell: pwsh

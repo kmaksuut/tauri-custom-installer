@@ -13,6 +13,7 @@ import {
   resolveAndValidateSigningKey,
   resolveOrBuildRuntimeExecutable,
   resolveTauriUpdaterSignature,
+  signExecutableIfConfigured,
   syncAppIconsToInstaller,
   validatePrivateKeyFileHygiene,
 } from '../src/commands/build';
@@ -861,5 +862,97 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(fs.existsSync(path.join(projectDir, 'installer', 'tailwind.config.js'))).toBe(false);
     expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'App.tsx'))).toBe(false);
     expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'App.svelte'))).toBe(true);
+  });
+
+  it('canonicalizes PE Authenticode fields in runtime SHA-256 and rejects slack-space trailers', () => {
+    const workDir = makeTempDir('tci-cli-pe-auth-');
+    const peRuntime = Buffer.alloc(512, 0);
+    peRuntime.write('MZ', 0, 'ascii');
+    const eLfanew = 0x80;
+    peRuntime.writeUInt32LE(eLfanew, 60);
+    peRuntime.write('PE\0\0', eLfanew, 'ascii');
+    const coff = eLfanew + 4;
+    const opt = coff + 20;
+    peRuntime.writeUInt16LE(240, coff + 16);
+    peRuntime.writeUInt16LE(0x020b, opt); // PE32+
+    const checksumOff = opt + 64;
+    const numRvaOff = opt + 108;
+    const secDirOff = opt + 144;
+    peRuntime.writeUInt32LE(16, numRvaOff);
+
+    const runtimePath = path.join(workDir, 'pe-runtime.exe');
+    const uiZipPath = path.join(workDir, 'ui.zip');
+    const payloadPath = path.join(workDir, 'payload.tar.zst');
+    const outExePath = path.join(workDir, 'PeSetup.exe');
+
+    const kp = generateHybridKeypair();
+    const pinRecord = buildRuntimePinRecord(
+      kp.publicKeyHex,
+      true,
+      kp.mlDsa65PublicKeySha256Hex,
+      true
+    );
+    pinRecord.copy(peRuntime, 320);
+
+    fs.writeFileSync(runtimePath, peRuntime);
+    fs.writeFileSync(uiZipPath, Buffer.from('PK_UI_PE'));
+    fs.writeFileSync(payloadPath, Buffer.from('ZSTD_PAYLOAD_PE'));
+
+    buildSfxExecutable({
+      runtimeExePath: runtimePath,
+      uiZipPath,
+      payloadPath,
+      manifest: {
+        appName: 'PeCliApp',
+        appId: 'com.cli.pe',
+        version: '1.0.0',
+        publisher: 'CLI Pub',
+        executableName: 'pecli.exe',
+      },
+      outputExePath: outExePath,
+      signingPrivateKeyPem: kp.privateKeyPem,
+      mlDsa65SeedHex: kp.mlDsa65SeedHex,
+      verifyRuntimePin: true,
+    });
+
+    const baseBuf = fs.readFileSync(outExePath);
+    const padLen = (8 - (baseBuf.length % 8)) % 8;
+    const winCert = Buffer.alloc(32, 0);
+    winCert.writeUInt32LE(32, 0);
+    winCert.writeUInt16LE(0x0200, 4);
+    winCert.writeUInt16LE(0x0002, 6);
+    const signedBuf = Buffer.concat([baseBuf, Buffer.alloc(padLen, 0), winCert]);
+    signedBuf.writeUInt32LE(0x12345678, checksumOff);
+    signedBuf.writeUInt32LE(baseBuf.length + padLen, secDirOff);
+    signedBuf.writeUInt32LE(32, secDirOff + 4);
+    fs.writeFileSync(outExePath, signedBuf);
+
+    const okInspect = inspectSfxExecutable(outExePath);
+    expect(okInspect.runtimeDigestValid).toBe(true);
+    expect(okInspect.trailerValid).toBe(true);
+    expect(okInspect.signatureValid).toBe(true);
+    expect(okInspect.hasAuthenticodeTrailer).toBe(true);
+
+    // Smuggling 1 extra byte beyond WIN_CERTIFICATE must fail trailerValid & signatureValid
+    fs.writeFileSync(outExePath, Buffer.concat([signedBuf, Buffer.from([0x90])]));
+    const badInspect = inspectSfxExecutable(outExePath);
+    expect(badInspect.trailerValid).toBe(false);
+    expect(badInspect.signatureValid).toBe(false);
+  });
+
+  it('fails closed when Authenticode signExecutableIfConfigured fails or PFX is missing', async () => {
+    const dir = makeTempDir('tci-cli-sign-fail-');
+    const exePath = path.join(dir, 'DummySetup.exe');
+    fs.writeFileSync(exePath, 'MZ');
+
+    const cfg = detectAppConfig(dir);
+    cfg.signPfxPath = path.join(dir, 'missing.pfx');
+    await expect(signExecutableIfConfigured(dir, exePath, cfg)).rejects.toThrow(
+      /PFX file not found/i
+    );
+
+    const cfgCmd = detectAppConfig(dir);
+    cfgCmd.signCommand = 'node -e "process.exit(1)"';
+    await expect(signExecutableIfConfigured(dir, exePath, cfgCmd)).rejects.toThrow();
   });
 });

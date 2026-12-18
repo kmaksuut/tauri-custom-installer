@@ -84,6 +84,184 @@ pub fn determine_install_action(existing_version: Option<&str>, target_version: 
     }
 }
 
+const RESERVED_URL_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "mailto",
+    "file",
+    "ftp",
+    "ftps",
+    "javascript",
+    "vbscript",
+    "data",
+    "blob",
+    "about",
+    "tel",
+    "sms",
+    "ws",
+    "wss",
+    "shell",
+    "search-ms",
+    "search",
+    "res",
+    "mhtml",
+    "its",
+    "mk",
+    "view-source",
+    "chrome",
+    "edge",
+    "brave",
+    "opera",
+    "firefox",
+    "tauri",
+    "tci",
+    "ipc",
+    "asset",
+    "smb",
+    "ldap",
+    "ldaps",
+    "nfs",
+    "ssh",
+    "telnet",
+    "rdp",
+    "vnc",
+    "callto",
+    "news",
+    "nntp",
+    "gopher",
+    "wais",
+    "cid",
+    "mid",
+    "urn",
+    "hcp",
+    "help",
+];
+
+const BLOCKED_FILE_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "scr", "msi", "msp", "ps1", "vbs", "vbe", "js", "jse", "wsf",
+    "wsh", "hta", "lnk", "pif", "cpl", "dll", "sys", "reg", "inf",
+];
+
+/// Validates a custom deep-link URL scheme against RFC 3986 syntax (`^[A-Za-z][A-Za-z0-9+.-]{0,63}$`)
+/// and blocks reserved Windows / browser / protocol-hijack schemes (including `ms-*`).
+pub fn normalize_and_validate_url_scheme(raw: &str) -> Result<String, String> {
+    let clean = raw
+        .trim()
+        .trim_end_matches("://")
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 64 {
+        return Err(format!(
+            "SECURITY: URL scheme '{}' is empty or exceeds 64 characters.",
+            raw
+        ));
+    }
+    let mut chars = clean.chars();
+    let Some(first) = chars.next() else {
+        return Err("SECURITY: Empty URL scheme.".to_string());
+    };
+    if !first.is_ascii_alphabetic()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return Err(format!(
+            "SECURITY: Invalid RFC 3986 URL scheme syntax '{}'.",
+            raw
+        ));
+    }
+    if clean.starts_with("ms-") || RESERVED_URL_SCHEMES.contains(&clean.as_str()) {
+        return Err(format!(
+            "SECURITY: Reserved or privileged URL scheme '{}' cannot be registered.",
+            clean
+        ));
+    }
+    Ok(clean)
+}
+
+/// Validates a file association extension (`^[A-Za-z0-9_-]{1,32}$`) and blocks executable/script types.
+pub fn normalize_and_validate_file_extension(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 32 {
+        return Err(format!(
+            "SECURITY: File extension '{}' is empty or exceeds 32 characters.",
+            raw
+        ));
+    }
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return Err(format!(
+            "SECURITY: Invalid file extension '{}'.",
+            raw
+        ));
+    }
+    if BLOCKED_FILE_EXTENSIONS.contains(&clean.as_str()) {
+        return Err(format!(
+            "SECURITY: Executable/script extension '.{}' cannot be hijacked via file association.",
+            clean
+        ));
+    }
+    Ok(clean)
+}
+
+#[cfg(target_os = "windows")]
+fn validate_registry_exe_path(exe_path: &str) -> Result<(), String> {
+    if exe_path.trim().is_empty()
+        || exe_path.contains('"')
+        || exe_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("SECURITY: Invalid executable path for registry command registration.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn is_safe_restored_reg_value(val: &str) -> bool {
+    val.len() <= 1024 && !val.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+#[cfg(target_os = "windows")]
+fn extract_command_executable(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(rest[..end].trim().replace('/', "\\").to_ascii_lowercase())
+    } else {
+        trimmed
+            .split_whitespace()
+            .next()
+            .map(|s| s.replace('/', "\\").to_ascii_lowercase())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn command_targets_our_executable(
+    cmd: &str,
+    executable_name: Option<&str>,
+    install_dir: Option<&str>,
+) -> bool {
+    let Some(cmd_exe) = extract_command_executable(cmd) else {
+        return false;
+    };
+    let Some(exe_name) = executable_name.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let exe_lower = exe_name.to_ascii_lowercase();
+    if let Some(dir) = install_dir.map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        let expected = format!(
+            "{}\\{}",
+            dir.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase(),
+            exe_lower
+        );
+        cmd_exe == expected
+    } else {
+        std::path::Path::new(&cmd_exe)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase() == exe_lower)
+            .unwrap_or(false)
+    }
+}
+
 pub fn check_existing_installation(app_id: &str) -> Option<ExistingInstall> {
     check_existing_installation_with_name(app_id, None)
 }
@@ -312,6 +490,7 @@ pub fn register_full_installation_with_snapshot(
 
         // 4. Register file associations and deep-link URL schemes with pre-mutation snapshots
         if let Some(m) = manifest {
+            let hive_name = if use_hklm { "HKLM" } else { "HKCU" };
             if !m.file_associations.is_empty() {
                 snapshot.file_associations = register_file_associations_with_snapshot(
                     &root,
@@ -323,6 +502,7 @@ pub fn register_full_installation_with_snapshot(
             if !m.url_schemes.is_empty() {
                 snapshot.url_schemes = register_url_schemes_with_snapshot(
                     &root,
+                    hive_name,
                     &m.app_id,
                     &m.app_name,
                     &exe_path,
@@ -352,14 +532,15 @@ fn register_file_associations_with_snapshot(
     exe_path: &str,
     associations: &[FileAssociation],
 ) -> Result<Vec<FileAssociationSnapshot>, String> {
+    validate_registry_exe_path(exe_path)?;
     let classes_prefix = classes_prefix_for_mode();
     let mut snapshots = Vec::new();
 
     for assoc in associations {
-        let clean_ext = assoc.ext.trim_start_matches('.');
-        if clean_ext.is_empty() {
+        if assoc.ext.trim().is_empty() {
             continue;
         }
+        let clean_ext = normalize_and_validate_file_extension(&assoc.ext)?;
         let prog_id = format!("{}.{}", app_id, clean_ext);
         let ext_key_path = format!(r"{}\.{}", classes_prefix, clean_ext);
 
@@ -418,22 +599,25 @@ fn register_file_associations_with_snapshot(
 #[cfg(target_os = "windows")]
 fn register_url_schemes_with_snapshot(
     root: &RegKey,
+    hive_name: &str,
     app_id: &str,
     app_name: &str,
     exe_path: &str,
     schemes: &[String],
 ) -> Result<Vec<UrlSchemeSnapshot>, String> {
+    validate_registry_exe_path(exe_path)?;
     let classes_prefix = classes_prefix_for_mode();
     let mut snapshots = Vec::new();
 
     for scheme in schemes {
-        let clean = scheme.trim().trim_end_matches("://").trim_end_matches(':');
-        if clean.is_empty() {
+        if scheme.trim().is_empty() {
             continue;
         }
+        let clean = normalize_and_validate_url_scheme(scheme)?;
         let scheme_path = format!(r"{}\{}", classes_prefix, clean);
 
         let mut created_by_tci = true;
+        let mut previous_owner_app_id = None;
         let mut previous_default = None;
         let mut previous_icon = None;
         let mut previous_command = None;
@@ -442,6 +626,7 @@ fn register_url_schemes_with_snapshot(
             let existing_owner: Option<String> = existing_key.get_value("TciOwnerAppId").ok();
             if existing_owner.as_deref() != Some(app_id) {
                 created_by_tci = false;
+                previous_owner_app_id = existing_owner;
                 previous_default = existing_key.get_value::<String, _>("").ok();
                 if let Ok(icon_k) = existing_key.open_subkey("DefaultIcon") {
                     previous_icon = icon_k.get_value::<String, _>("").ok();
@@ -457,9 +642,8 @@ fn register_url_schemes_with_snapshot(
             .map_err(|e| format!("Failed creating URL scheme key '{}': {}", scheme_path, e))?;
         let _ = s_key.set_value("", &format!("URL:{} Protocol", app_name));
         let _ = s_key.set_value("URL Protocol", &"");
-        if created_by_tci {
-            let _ = s_key.set_value("TciOwnerAppId", &app_id);
-        }
+        // Always stamp current owner so uninstalling a prior owner never deletes our registration
+        let _ = s_key.set_value("TciOwnerAppId", &app_id);
         if let Ok((icon_key, _)) = s_key.create_subkey("DefaultIcon") {
             let _ = icon_key.set_value("", &format!("\"{}\",0", exe_path));
         }
@@ -469,9 +653,23 @@ fn register_url_schemes_with_snapshot(
                 .map_err(|e| format!("Failed setting URL scheme command '{}': {}", clean, e))?;
         }
 
+        // Prevent stale per-user HKCU entry from silently shadowing per-machine HKLM registration
+        if hive_name.eq_ignore_ascii_case("HKLM") && !is_dry_run() {
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            if let Ok(hkcu_key) = hkcu.open_subkey_with_flags(&scheme_path, KEY_READ) {
+                let hkcu_owner: Option<String> = hkcu_key.get_value("TciOwnerAppId").ok();
+                drop(hkcu_key);
+                if hkcu_owner.as_deref() == Some(app_id) {
+                    let _ = hkcu.delete_subkey_all(&scheme_path);
+                }
+            }
+        }
+
         snapshots.push(UrlSchemeSnapshot {
-            scheme: clean.to_string(),
+            scheme: clean,
+            hive: hive_name.to_string(),
             created_by_tci,
+            previous_owner_app_id,
             previous_default,
             previous_command,
             previous_icon,
@@ -580,91 +778,111 @@ fn classes_prefix_for_mode() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-fn hives_for_scope(install_scope: Option<&str>) -> Vec<RegKey> {
+fn hives_for_scope(install_scope: Option<&str>) -> Vec<(&'static str, RegKey)> {
     if is_dry_run() {
-        return vec![RegKey::predef(HKEY_CURRENT_USER)];
+        return vec![("HKCU", RegKey::predef(HKEY_CURRENT_USER))];
     }
     match install_scope {
-        Some(s) if s.eq_ignore_ascii_case("perUser") => vec![RegKey::predef(HKEY_CURRENT_USER)],
+        Some(s) if s.eq_ignore_ascii_case("perUser") => {
+            vec![("HKCU", RegKey::predef(HKEY_CURRENT_USER))]
+        }
         Some(s) if s.eq_ignore_ascii_case("perMachine") => {
-            vec![RegKey::predef(HKEY_LOCAL_MACHINE)]
+            vec![("HKLM", RegKey::predef(HKEY_LOCAL_MACHINE))]
         }
         _ => vec![
-            RegKey::predef(HKEY_CURRENT_USER),
-            RegKey::predef(HKEY_LOCAL_MACHINE),
+            ("HKCU", RegKey::predef(HKEY_CURRENT_USER)),
+            ("HKLM", RegKey::predef(HKEY_LOCAL_MACHINE)),
         ],
     }
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn remove_classes_entries_with_snapshot(
     root: &RegKey,
+    hive_name: &str,
     classes_prefix: &str,
     app_id: &str,
     executable_name: Option<&str>,
+    install_dir: Option<&str>,
     url_schemes: &[String],
     file_associations: &[String],
     snapshot: Option<&RegistrySnapshot>,
 ) {
     for scheme in url_schemes {
-        let clean = scheme.trim().trim_end_matches("://").trim_end_matches(':');
-        if clean.is_empty() {
+        let Ok(clean) = normalize_and_validate_url_scheme(scheme) else {
             continue;
-        }
+        };
         let scheme_path = format!(r"{}\{}", classes_prefix, clean);
         let snap = snapshot.and_then(|s| {
             s.url_schemes
                 .iter()
-                .find(|u| u.scheme.eq_ignore_ascii_case(clean))
+                .find(|u| u.scheme.eq_ignore_ascii_case(&clean))
         });
+
+        if let Some(u_snap) = snap {
+            if !u_snap.hive.is_empty() && !u_snap.hive.eq_ignore_ascii_case(hive_name) {
+                continue;
+            }
+        }
 
         if let Ok(s_key) = root.open_subkey_with_flags(&scheme_path, KEY_READ | KEY_WRITE) {
             let owner: Option<String> = s_key.get_value("TciOwnerAppId").ok();
-            let owned_by_us = owner.as_deref() == Some(app_id);
+            if owner.as_deref() != Some(app_id) {
+                continue;
+            }
 
-            if owned_by_us {
-                drop(s_key);
-                let _ = root.delete_subkey_all(&scheme_path);
-            } else if let Some(u_snap) = snap {
-                if !u_snap.created_by_tci {
-                    // Only restore our values if the command still points to our executable
-                    let points_to_us = executable_name
-                        .and_then(|exe| {
-                            s_key
-                                .open_subkey(r"shell\open\command")
-                                .ok()
-                                .and_then(|k| k.get_value::<String, _>("").ok())
-                                .map(|cmd| cmd.to_ascii_lowercase().contains(&exe.to_ascii_lowercase()))
-                        })
-                        .unwrap_or(false);
+            if executable_name.is_some() {
+                let current_cmd = s_key
+                    .open_subkey(r"shell\open\command")
+                    .ok()
+                    .and_then(|k| k.get_value::<String, _>("").ok())
+                    .unwrap_or_default();
+                if !command_targets_our_executable(&current_cmd, executable_name, install_dir) {
+                    continue;
+                }
+            }
 
-                    if points_to_us {
-                        if let Some(ref prev_def) = u_snap.previous_default {
-                            let _ = s_key.set_value("", prev_def);
-                        }
-                        if let Some(ref prev_icon) = u_snap.previous_icon {
-                            if let Ok(ik) = s_key.open_subkey_with_flags("DefaultIcon", KEY_WRITE) {
-                                let _ = ik.set_value("", prev_icon);
-                            }
-                        }
-                        if let Some(ref prev_cmd) = u_snap.previous_command {
-                            if let Ok(ck) =
-                                s_key.open_subkey_with_flags(r"shell\open\command", KEY_WRITE)
-                            {
-                                let _ = ck.set_value("", prev_cmd);
-                            }
+            if let Some(u_snap) = snap.filter(|u| !u.created_by_tci) {
+                if let Some(ref prev_def) = u_snap.previous_default {
+                    if is_safe_restored_reg_value(prev_def) {
+                        let _ = s_key.set_value("", prev_def);
+                    }
+                }
+                if let Some(ref prev_owner) = u_snap.previous_owner_app_id {
+                    if is_safe_restored_reg_value(prev_owner) {
+                        let _ = s_key.set_value("TciOwnerAppId", prev_owner);
+                    }
+                } else {
+                    let _ = s_key.delete_value("TciOwnerAppId");
+                }
+                if let Some(ref prev_icon) = u_snap.previous_icon {
+                    if is_safe_restored_reg_value(prev_icon) {
+                        if let Ok(ik) = s_key.open_subkey_with_flags("DefaultIcon", KEY_WRITE) {
+                            let _ = ik.set_value("", prev_icon);
                         }
                     }
                 }
+                if let Some(ref prev_cmd) = u_snap.previous_command {
+                    if is_safe_restored_reg_value(prev_cmd) {
+                        if let Ok(ck) =
+                            s_key.open_subkey_with_flags(r"shell\open\command", KEY_WRITE)
+                        {
+                            let _ = ck.set_value("", prev_cmd);
+                        }
+                    }
+                }
+            } else {
+                drop(s_key);
+                let _ = root.delete_subkey_all(&scheme_path);
             }
         }
     }
 
     for ext in file_associations {
-        let clean_ext = ext.trim_start_matches('.');
-        if clean_ext.is_empty() {
+        let Ok(clean_ext) = normalize_and_validate_file_extension(ext) else {
             continue;
-        }
+        };
         let prog_id = format!("{}.{}", app_id, clean_ext);
         let prog_key_path = format!(r"{}\{}", classes_prefix, prog_id);
         let _ = root.delete_subkey_all(&prog_key_path);
@@ -679,17 +897,20 @@ fn remove_classes_entries_with_snapshot(
                 let snap = snapshot.and_then(|s| {
                     s.file_associations
                         .iter()
-                        .find(|a| a.ext.eq_ignore_ascii_case(clean_ext))
+                        .find(|a| a.ext.eq_ignore_ascii_case(&clean_ext))
                 });
                 match snap.and_then(|a| a.previous_default.as_deref()) {
-                    Some(prev) => {
+                    Some(prev) if is_safe_restored_reg_value(prev) => {
                         let _ = ext_key.set_value("", &prev);
                     }
-                    None => {
+                    _ => {
                         let _ = ext_key.delete_value("");
                     }
                 }
-                if let Some(prev_ct) = snap.and_then(|a| a.previous_content_type.as_deref()) {
+                if let Some(prev_ct) = snap
+                    .and_then(|a| a.previous_content_type.as_deref())
+                    .filter(|ct| is_safe_restored_reg_value(ct))
+                {
                     let _ = ext_key.set_value("Content Type", &prev_ct);
                 }
             }
@@ -751,11 +972,13 @@ pub fn remove_stale_registrations_scoped(
     #[cfg(target_os = "windows")]
     {
         let classes_prefix = classes_prefix_for_mode();
-        for root in hives_for_scope(install_scope) {
+        for (hive_name, root) in hives_for_scope(install_scope) {
             remove_classes_entries_with_snapshot(
                 &root,
+                hive_name,
                 classes_prefix,
                 app_id,
+                None,
                 None,
                 &stale_schemes,
                 &stale_assocs,
@@ -813,7 +1036,7 @@ pub fn restore_and_remove_registry_entries(
         };
 
         let effective_scope = install_scope.or_else(|| snapshot.map(|s| s.install_scope.as_str()));
-        for root in hives_for_scope(effective_scope) {
+        for (hive_name, root) in hives_for_scope(effective_scope) {
             let uninstall_path = uninstall_subkey_path(app_id);
             let _ = root.delete_subkey_all(&uninstall_path);
 
@@ -869,9 +1092,11 @@ pub fn restore_and_remove_registry_entries(
 
             remove_classes_entries_with_snapshot(
                 &root,
+                hive_name,
                 classes_prefix,
                 app_id,
                 executable_name,
+                install_dir,
                 url_schemes,
                 file_associations,
                 snapshot,

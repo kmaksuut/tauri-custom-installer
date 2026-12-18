@@ -66,6 +66,7 @@ export interface TciUserConfig {
         timestampUrl?: string;
         pfxPath?: string;
         passwordEnv?: string;
+        requireAuthenticode?: boolean;
         ed25519PrivateKeyPath?: string;
         ed25519PrivateKeyEnv?: string;
         ed25519PublicKeyHex?: string;
@@ -108,6 +109,7 @@ export interface AppConfig {
     timestampUrl?: string;
     signPfxPath?: string;
     signPasswordEnv?: string;
+    requireAuthenticode?: boolean;
     ed25519PrivateKeyPath?: string;
     ed25519PrivateKeyEnv?: string;
     ed25519PublicKeyHex?: string;

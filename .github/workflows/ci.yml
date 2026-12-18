@@ -40,8 +40,14 @@ jobs:
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-audit
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+        with:
+          tool: cargo-deny
       - name: Rust Cargo Security Audit
         run: cargo audit
+      - name: Rust Cargo Deny Check
+        run: cargo deny check advisories sources
       - name: Bun Dependency Security Audit
         run: bun audit --audit-level=moderate
 

@@ -1,10 +1,10 @@
-use std::fs;
+use std::io::Read;
 use std::path::Path;
 use sha2::{Digest, Sha256};
 use crate::extractor::sanitize_archive_entry_path;
 use crate::models::InstalledCertificateEntry;
 use crate::registry::is_dry_run;
-use crate::safe_fs::{is_reparse_point, verify_path_contained_no_reparse};
+use crate::safe_fs::{is_reparse_point, safe_open_read, verify_path_contained_no_reparse};
 
 const ALLOWED_STORES: [&str; 4] = ["Root", "TrustedPublisher", "CA", "My"];
 
@@ -175,11 +175,22 @@ pub fn install_certificate_file_with_policy(
 
     let canonical_store = normalize_allowed_store(store_name)?;
     let canonical_scope = normalize_allowed_scope(scope)?;
-    if canonical_store == "Root" && !allow_root_ca {
-        return Err(
-            "SECURITY: Installing into the Windows 'Root' store requires explicit allowRootCa=true in the signed manifest."
-                .to_string(),
-        );
+    if canonical_store == "Root" {
+        #[cfg(not(feature = "root-ca-install"))]
+        {
+            let _ = allow_root_ca;
+            return Err(
+                "SECURITY: Installing certificates into the Windows 'Root' CA store is disabled by default. Recompile with Cargo feature 'root-ca-install' and set allowRootCa=true in the signed manifest."
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "root-ca-install")]
+        if !allow_root_ca {
+            return Err(
+                "SECURITY: Installing into the Windows 'Root' store requires explicit allowRootCa=true in the signed manifest."
+                    .to_string(),
+            );
+        }
     }
 
     let clean_rel = sanitize_archive_entry_path(relative_path).ok_or_else(|| {
@@ -197,7 +208,10 @@ pub fn install_certificate_file_with_policy(
     }
     verify_path_contained_no_reparse(install_dir, &cert_path)?;
 
-    let raw = fs::read(&cert_path)
+    let mut cert_file = safe_open_read(install_dir, &cert_path)?;
+    let mut raw = Vec::new();
+    cert_file
+        .read_to_end(&mut raw)
         .map_err(|e| format!("Failed reading certificate file {:?}: {}", cert_path, e))?;
     let der = parse_certificate_bytes(&raw)?;
     let normalized_pin = normalize_sha256_thumbprint(pinned_raw)?;
@@ -241,7 +255,7 @@ pub fn install_certificate_file(
         scope,
         expected_sha256,
         false,
-        true,
+        false,
     )
     .map(|_| ())
 }

@@ -90,6 +90,7 @@ export interface SfxInspectionResult {
     ed25519SignatureValid?: boolean;
     mlDsa65SignatureValid?: boolean;
     runtimeDigestValid?: boolean;
+    trailerValid?: boolean;
     ed25519PubkeyHex?: string;
     mlDsa65PubkeySha256Hex?: string;
     hasAuthenticodeTrailer: boolean;
@@ -161,6 +162,27 @@ export declare function buildV4SigningMessage(params: {
         pubkey: Buffer;
     }>;
 }): Buffer;
+export interface PeAuthenticodeLayout {
+    checksumOffset: number;
+    securityDirOffset: number;
+    certTableOffset: number;
+    certTableSize: number;
+}
+/**
+ * Parses PE OptionalHeader `CheckSum` and `IMAGE_DIRECTORY_ENTRY_SECURITY` offsets within `runtimeSize`.
+ * Returns `null` for non-PE synthetic test buffers.
+ */
+export declare function parsePeAuthenticodeLayout(buf: Buffer, runtimeSize: number): PeAuthenticodeLayout | null;
+/**
+ * Computes canonical SHA-256 over `[0..runtimeSize]`, zeroing PE Authenticode `CheckSum`
+ * and `IMAGE_DIRECTORY_ENTRY_SECURITY` so post-build `signtool` signatures remain valid.
+ */
+export declare function computeCanonicalRuntimeSha256(buf: Buffer, runtimeSize: number): Buffer;
+/**
+ * Verifies any trailing bytes after `footerEnd` match PE `IMAGE_DIRECTORY_ENTRY_SECURITY`
+ * (`WIN_CERTIFICATE`) cleanly without slack-space smuggling.
+ */
+export declare function verifyPeAuthenticodeTrailer(buf: Buffer, runtimeSize: number, footerEnd: number): boolean;
 export declare function applyExecutableIcon(exe: Buffer, icoPath: string): Buffer;
 export declare function buildSfxExecutable(input: SfxBuildInput): SfxBuildOutput;
 /**
