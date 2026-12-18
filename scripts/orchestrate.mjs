@@ -337,14 +337,14 @@ function collectUiAuditIssues(templates) {
       errors.push(`Template '${tpl}' is missing visible error state handling`);
     }
 
-    if (tpl === 'nebula-3d') {
+    if (tpl === '3d') {
       const threeCanvasPath = path.join(tplRoot, 'src', 'components', 'ThreeCanvas.tsx');
       if (!fs.existsSync(threeCanvasPath)) {
-        errors.push(`Template 'nebula-3d' missing src/components/ThreeCanvas.tsx`);
+        errors.push(`Template '3d' missing src/components/ThreeCanvas.tsx`);
       } else {
         const tc = fs.readFileSync(threeCanvasPath, 'utf8');
         if (!tc.includes('try') || !tc.includes('WebGLRenderer') || !tc.includes('Math.max(')) {
-          errors.push(`Template 'nebula-3d' ThreeCanvas.tsx must wrap WebGLRenderer in try/catch and clamp height`);
+          errors.push(`Template '3d' ThreeCanvas.tsx must wrap WebGLRenderer in try/catch and clamp height`);
         }
       }
     }

@@ -1,6 +1,6 @@
 ---
 name: tci-ui-expert
-description: Audits and fixes UI state bugs, async race conditions, WebGL fallbacks, accessibility, and multi-framework template parity across all tauri-custom-installer UI templates (react, nebula-3d, svelte, vue, vanilla) and packages/client. Use when diagnosing UI bugs or modifying installer templates.
+description: Audits and fixes UI state bugs, async race conditions, WebGL fallbacks, accessibility, and multi-framework template parity across all tauri-custom-installer UI templates (react, 3d, svelte, vue, vanilla) and packages/client. Use when diagnosing UI bugs or modifying installer templates.
 ---
 
 # TCI UI Expert Agent
@@ -17,7 +17,7 @@ node scripts/orchestrate.mjs verify
 
 ## Template UI Quality & Parity Checklist
 
-Verify across every template (`react`, `nebula-3d`, `svelte`, `vue`, `vanilla`):
+Verify across every template (`react`, `3d`, `svelte`, `vue`, `vanilla`):
 1. **Complete State Machine Coverage**:
    - Install flow must visibly handle `welcome`, `license` (when `licenseText` is set), `options`, `running_warning`, `installing`, `completed`, `cancelled`, and `error`.
    - Uninstall flow must visibly handle `confirm`, `running_warning`, `uninstalling`, `completed`, and `error`.

@@ -9,13 +9,13 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-custom-installer/client": "file:../../packages/client",
-    "svelte": "^5.0.0"
+    "svelte": "^5.61.1"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^5.0.0",
-    "typescript": "^5.7.3",
-    "vite": "^6.4.6"
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }

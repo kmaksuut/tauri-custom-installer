@@ -68,7 +68,7 @@ try {
 
 ### 2. Framework-Agnostic Store (`createInstallerStore`)
 
-Provides a complete reactive state machine covering install, upgrade, running-process recovery, elevation (`ELEVATION_REQUIRED`), uninstall, RTL/i18n, and license/path validation—usable from Vue, Svelte, Vanilla JS, or custom renderers.
+Provides a complete reactive state machine covering `welcome`, `license` (`licenseAccepted` / `setLicenseAccepted`), `options`, install, upgrade, running-process recovery, elevation (`ELEVATION_REQUIRED`), uninstall, RTL/i18n, and path validation—usable from Vue, Svelte, Vanilla JS, or custom renderers.
 
 ```ts
 import { createInstallerStore } from '@tauri-custom-installer/client';
@@ -93,7 +93,13 @@ await store.init();
 import { useInstaller, useUninstall } from '@tauri-custom-installer/client/react';
 ```
 
-See [`templates/react`](../../templates/react/README.md) and [`templates/nebula-3d`](../../templates/nebula-3d/README.md) for complete UI implementations.
+See the official starter templates on GitHub for complete UI implementations:
+
+- [`react`](https://github.com/kmaksuut/tauri-custom-installer/blob/master/templates/react/README.md) — Classic **Next → Next → Next → Install** multi-step React 19 wizard (`ElectricBorder` + `SpotlightCard`)
+- [`3d`](https://github.com/kmaksuut/tauri-custom-installer/blob/master/templates/3d/README.md) — Three.js WebGL shader & spatial audio template
+- [`svelte`](https://github.com/kmaksuut/tauri-custom-installer/blob/master/templates/svelte/README.md) — Svelte 5 Runes template
+- [`vue`](https://github.com/kmaksuut/tauri-custom-installer/blob/master/templates/vue/README.md) — Vue 3 Composition API template
+- [`vanilla`](https://github.com/kmaksuut/tauri-custom-installer/blob/master/templates/vanilla/README.md) — Zero-framework TypeScript template
 
 ## Browser Dev Simulator Scenarios
 
@@ -112,4 +118,4 @@ In packaged SFX builds, calling `InstallerApi.getSystemInfo(...)` returns `info.
 
 ## License
 
-[MIT](./LICENSE) © kmaksuut & Tauri Custom Installer Contributors
+[MIT](https://github.com/kmaksuut/tauri-custom-installer/blob/master/LICENSE) © kmaksuut & Tauri Custom Installer Contributors

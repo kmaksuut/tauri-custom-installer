@@ -52,8 +52,8 @@ bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe
 
 ## Templates
 
-- `templates/react` (port `1421`): React 19 + Tailwind CSS + ElectricBorder / SpotlightCard / AuroraBackground
-- `templates/nebula-3d` (port `1421`, aliases `3d`, `nebula`, `spatial`, `three`, `futuristic-3d`): Three.js GLSL Shaders + Solid Spatial Console + Web Audio SFX
+- `templates/react` (port `1421`): React 19 + Tailwind CSS + Classic Next → Next → Next → Install Wizard + ElectricBorder / SpotlightCard / AuroraBackground
+- `templates/3d` (port `1421`): Three.js GLSL Shaders + Solid Spatial Console + Web Audio SFX
 - `templates/vanilla` (port `1422`): Zero-framework TypeScript/HTML/CSS
 - `templates/svelte` (port `1423`): Svelte 5 Runes (`$state`)
 - `templates/vue` (port `1424`): Vue 3 Composition API (`<script setup lang="ts">`)

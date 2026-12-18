@@ -28,13 +28,20 @@ Scaffolds an installer UI directory (`./installer` by default), writes `tci.conf
 
 ```bash
 bunx tci init --template react
-bunx tci init --template nebula-3d
+bunx tci init --template 3d
 bunx tci init --template svelte
 bunx tci init --template vue
 bunx tci init --template vanilla
 ```
 
-- **Template aliases**: `3d`, `nebula`, `spatial`, `gaming`, `gaming-3d`, `three`, `threejs`, `futuristic`, `futuristic-3d` resolve cleanly to `nebula-3d`.
+| Template | Stack & Experience |
+| --- | --- |
+| `react` *(default)* | React 19 + Tailwind CSS — Classic **Next → Next → Next → Install** wizard with `ElectricBorder` & `SpotlightCard` |
+| `3d` | Three.js GLSL Shaders + WebGL + React — Spatial 3D console UI with Web Audio SFX and fallback guard |
+| `svelte` | Svelte 5 Runes (`$state`) — Ultra-light reactive installer |
+| `vue` | Vue 3 Composition API — `<script setup lang="ts">` wizard |
+| `vanilla` | Zero-framework TypeScript/HTML/CSS — Minimal binary footprint |
+
 - **Flags**:
   - `-t, --template <type>` — UI starter template
   - `-n, --name <appName>` — Override application display name
@@ -52,7 +59,7 @@ cd installer && bun install   # or: npm install
 
 ### `tci dev [--tauri]`
 
-- **Browser HMR simulator (`bunx tci dev`)**: Starts Vite in `./installer` (`react` / `nebula-3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) with `@tauri-custom-installer/client` mock scenarios (`?scenario=success|app_running|already_installed_upgrade|insufficient_space|uninstall`).
+- **Browser HMR simulator (`bunx tci dev`)**: Starts Vite in `./installer` (`react` / `3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) with `@tauri-custom-installer/client` mock scenarios (`?scenario=success|app_running|already_installed_upgrade|insufficient_space|uninstall`).
 - **Native Windows sandbox (`bunx tci dev --tauri`)**: Automatically locates your local `@tauri-apps/cli` (`node_modules/.bin/tauri.exe` on Bun, `tauri.cmd` on npm/pnpm/yarn), global `tauri`, or `cargo tauri`, and launches the real frameless Tauri v2 window with **`TCI_DRY_RUN=1`** (registry writes isolated under `HKCU\Software\tci-sandbox\...` and CryptoAPI cert enrollment in validated no-op mode).
 
 ### `tci build`
@@ -65,7 +72,7 @@ Compiles your Tauri application and installer frontend, stages certificates & pa
 4. **SFX V3 Ed25519 & V4 Hybrid (Ed25519 + FIPS 204 ML-DSA-65) Signing**: `tci init` auto-generates Hybrid V4 keys into `./certs/` and wires `tci.config.json` `sign`; local `tci build` also auto-provisions missing keys (while CI stays fail-closed unless `--auto-keygen` is passed). When an optional 32-byte ML-DSA-65 private seed (`sign.mlDsa65SeedPath` or `TCI_SIGNING_MLDSA65_SEED`; run `tci cert keygen --hybrid`) is configured, `tci build` uses **SFX V4 Hybrid** (`TCI_SFX_V4` + bounded `TCI_SIG4` TLV signature block), compiles or verifies the runtime with `TCI_TRUSTED_PUBKEY_HEX` + `TCI_TRUSTED_PQ_PUBKEY_SHA256` + `TCI_REQUIRE_HYBRID=1` (rejecting V1/V2/V3 downgrades and requiring **both** Ed25519 and ML-DSA-65 signatures to verify), signs both `*_SETUP` and `*_UNINST` transcripts, and applies SHA-256 CTR armoring (obfuscation, not confidentiality encryption). All workspace commands also auto-detect the parent project root if invoked from inside `./installer/`.
 5. **Authenticode Code Signing & Updater `.sig`**: Signs the executable via `sign.command`, store thumbprint (`sign.certificateThumbprint`, recommended so no password traverses process `argv`), or PFX (`sign.pfxPath` + `sign.passwordEnv`) + RFC 3161 timestamping (`timestampUrl`) while redacting `/p <secret>` on error. When `createUpdaterArtifacts` is enabled, resolves real Tauri minisign `.sig` signatures (`TAURI_SIGNING_PRIVATE_KEY`) for `dist/latest.json`.
 
-Flags: `-r, --release` (default), `-d, --debug`, `--skip-app-build`, `--arch <x64|arm64|x86>`, `--auto-keygen`, `--hybrid` / `--no-hybrid`, `--sign` / `--no-sign`, `--dry-run`.
+Flags: `-r, --release` (default), `-d, --debug`, `--skip-app-build`, `--arch <x64|arm64|x86>`, `--require-authenticode`, `--auto-keygen`, `--hybrid` / `--no-hybrid`, `--sign` / `--no-sign`, `--dry-run`.
 
 ### `tci cert [action] [target]`
 
@@ -148,4 +155,4 @@ bunx tci winget -o ./winget --url https://github.com/org/repo/releases/download/
 
 ## License
 
-[MIT](./LICENSE) © kmaksuut & Tauri Custom Installer Contributors
+[MIT](https://github.com/kmaksuut/tauri-custom-installer/blob/master/LICENSE) © kmaksuut & Tauri Custom Installer Contributors

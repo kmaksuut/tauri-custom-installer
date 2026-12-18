@@ -4,7 +4,7 @@ Integrate `tauri-custom-installer` into any **Tauri v2** desktop repository in m
 
 ## 1. Prerequisites
 
-- **Bun** `>= 1.1` or **Node.js** `>= 20.19.0`
+- **Bun** `>= 1.1` or **Node.js** `>= 22.12.0`
 - **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC Build Tools
 - **Tauri v2 CLI**: `@tauri-apps/cli` (`bun add -d @tauri-apps/cli` / `npm install -D @tauri-apps/cli`) or `cargo-tauri` (`cargo install tauri-cli`) — required for `tci dev --tauri` and compiling your main Tauri binary
 - **Optional (Authenticode signing)**: Windows SDK containing `signtool.exe`
@@ -19,7 +19,7 @@ npx @tauri-custom-installer/cli@latest check
 
 ## 2. Install CLI & Scaffold an Installer UI
 
-Inside your Tauri v2 project root, install the CLI as a devDependency (so `bunx tci ...` / `npx tci ...` resolves locally) and initialize one of the five supported templates (`react`, `nebula-3d`, `svelte`, `vue`, or `vanilla`):
+Inside your Tauri v2 project root, install the CLI as a devDependency (so `bunx tci ...` / `npx tci ...` resolves locally) and initialize one of the five supported templates (`react`, `3d`, `svelte`, `vue`, or `vanilla`):
 
 ```bash
 # Install CLI locally (recommended)
@@ -31,7 +31,7 @@ bunx tci init --template svelte
 
 # Other templates:
 # bunx tci init --template react          # default
-# bunx tci init --template nebula-3d     # aliases: 3d, nebula, spatial, three, futuristic-3d
+# bunx tci init --template 3d
 # bunx tci init --template vue
 # bunx tci init --template vanilla
 ```
@@ -116,7 +116,7 @@ bunx tci dev
 # or: npx tci dev
 ```
 
-Open your template's local dev server (`react` / `nebula-3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) and exercise every workflow with query parameters:
+Open your template's local dev server (`react` / `3d`: `:1421`, `vanilla`: `:1422`, `svelte`: `:1423`, `vue`: `:1424`) and exercise every workflow with query parameters:
 - `?scenario=success`
 - `?scenario=app_running`
 - `?scenario=already_installed_upgrade`

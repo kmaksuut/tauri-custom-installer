@@ -24,7 +24,7 @@ Object.defineProperty(exports, "ensureProjectGitignore", { enumerable: true, get
 const cert_1 = require("./cert");
 exports.AVAILABLE_TEMPLATES = [
     'react',
-    'nebula-3d',
+    '3d',
     'svelte',
     'vue',
     'vanilla',
@@ -70,19 +70,7 @@ function promptChoice(question, choices, defaultIndex = 0) {
     });
 }
 function normalizeTemplateName(template) {
-    const lower = template.trim().toLowerCase();
-    if (lower === '3d' ||
-        lower === 'gaming' ||
-        lower === 'gaming-3d' ||
-        lower === 'three' ||
-        lower === 'threejs' ||
-        lower === 'futuristic' ||
-        lower === 'futuristic-3d' ||
-        lower === 'nebula' ||
-        lower === 'spatial') {
-        return 'nebula-3d';
-    }
-    return lower;
+    return template.trim().toLowerCase();
 }
 function getCliRootDir() {
     const candidates = [
@@ -393,8 +381,8 @@ async function runInit(options) {
         }
         else {
             const frameworkMap = {
-                'React 19 + ElectricBorder + Spotlight UI (Recommended)': 'react',
-                'Nebula 3D Spatial (Three.js Shaders + Spatial Glass UI + Audio)': 'nebula-3d',
+                'React 19 Wizard (Next -> Next -> Next -> Install, Recommended)': 'react',
+                '3D Spatial (Three.js Shaders + Spatial Console UI + Audio)': '3d',
                 'Svelte 5 + TypeScript': 'svelte',
                 'Vue 3 + TypeScript': 'vue',
                 'Vanilla HTML/CSS/TypeScript': 'vanilla',

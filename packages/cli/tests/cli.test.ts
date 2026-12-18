@@ -837,6 +837,38 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
     expect(ensureCargoCustomProtocolFeature(instDir)).toBe(false);
   });
 
+  it('supports canonical --template 3d and rejects legacy nebula-3d or old aliases', () => {
+    const cliRoot = path.resolve(__dirname, '..');
+    const cliBin = path.join(cliRoot, 'bin', 'tci.js');
+    const appDir = makeTempDir('tci-cli-3d-');
+    fs.writeFileSync(
+      path.join(appDir, 'package.json'),
+      JSON.stringify({ name: 'demo-3d-app', version: '1.0.0' }, null, 2)
+    );
+
+    const out3d = execFileSync('node', [cliBin, 'init', '--template', '3d', '--yes', '--no-keygen'], {
+      cwd: appDir,
+      encoding: 'utf8',
+    });
+    expect(out3d).toContain('Custom installer initialized successfully');
+    expect(fs.existsSync(path.join(appDir, 'installer', 'src', 'components', 'ThreeCanvas.tsx'))).toBe(true);
+    const cfg = JSON.parse(fs.readFileSync(path.join(appDir, 'tci.config.json'), 'utf8'));
+    expect(cfg.template).toBe('3d');
+
+    const badDir = makeTempDir('tci-cli-old-alias-');
+    fs.writeFileSync(
+      path.join(badDir, 'package.json'),
+      JSON.stringify({ name: 'bad-alias-app', version: '1.0.0' }, null, 2)
+    );
+    expect(() =>
+      execFileSync('node', [cliBin, 'init', '--template', 'nebula-3d', '--yes', '--no-keygen'], {
+        cwd: badDir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      })
+    ).toThrow();
+  });
+
   it('removes stale postcss/tailwind configs and old src files when switching templates with init --force', () => {
     const cliRoot = path.resolve(__dirname, '..');
     const cliBin = path.join(cliRoot, 'bin', 'tci.js');
@@ -850,9 +882,12 @@ describe('TCI CLI Security, Armor, Signing & Hygiene', () => {
       cwd: projectDir,
       encoding: 'utf8',
     });
-    expect(fs.existsSync(path.join(projectDir, 'installer', 'postcss.config.js'))).toBe(true);
-    expect(fs.existsSync(path.join(projectDir, 'installer', 'tailwind.config.js'))).toBe(true);
     expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'App.tsx'))).toBe(true);
+    expect(fs.existsSync(path.join(projectDir, 'installer', 'src', 'components', 'LicenseStep.tsx'))).toBe(true);
+
+    // Simulate legacy Tailwind v3 / PostCSS config remnants before switching templates
+    fs.writeFileSync(path.join(projectDir, 'installer', 'postcss.config.js'), 'module.exports = {};');
+    fs.writeFileSync(path.join(projectDir, 'installer', 'tailwind.config.js'), 'module.exports = {};');
 
     execFileSync('node', [cliBin, 'init', '--template', 'svelte', '--force', '--yes', '--no-keygen'], {
       cwd: projectDir,

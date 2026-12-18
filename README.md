@@ -51,13 +51,13 @@ Traditional installers run rigid 1990s scripts (NSIS) or download massive 100MB+
 
 Run `init` inside your Tauri v2 project and pick the framework you love:
 
-| Template | Alias(es) | Framework Stack | Features | Guide |
-| --- | --- | --- | --- | --- |
-| `react` *(default)* | — | React 19 + Tailwind CSS | ReactBits-inspired `ElectricBorder`, `SpotlightCard`, `AuroraBackground`, `ClickSpark`, step sidebar | [React Guide](./templates/react/README.md) |
-| `nebula-3d` | `3d`, `nebula`, `spatial`, `gaming`, `three`, `threejs`, `futuristic-3d` | Three.js Shaders + WebGL + React | GLSL volumetric plasma core, iridescent crystal, 3D progress arc, Web Audio SFX, fallback guard | [Nebula 3D Guide](./templates/nebula-3d/README.md) |
-| `svelte` | — | **Svelte 5 Runes** (`$state`) | Ultra-light reactive wizard, minimal bundle size | [Svelte Guide](./templates/svelte/README.md) |
-| `vue` | — | Vue 3 Composition API | `<script setup lang="ts">`, Vue reactivity | [Vue Guide](./templates/vue/README.md) |
-| `vanilla` | — | Zero-Framework HTML/CSS/TS | Smallest possible binary footprint | [Vanilla Guide](./templates/vanilla/README.md) |
+| Template | Framework Stack | Features | Guide |
+| --- | --- | --- | --- |
+| `react` *(default)* | React 19 + Tailwind CSS | Classic **Next → Next → Next → Install** wizard (`Welcome`, `License`, `Destination`, `Ready`, `Install`, `Finish`) with `ElectricBorder`, `SpotlightCard`, `AuroraBackground`, `ClickSpark` | [React Guide](./templates/react/README.md) |
+| `3d` | Three.js Shaders + WebGL + React | GLSL volumetric plasma core, iridescent crystal, 3D progress arc, Web Audio SFX, fallback guard | [3D Guide](./templates/3d/README.md) |
+| `svelte` | **Svelte 5 Runes** (`$state`) | Ultra-light reactive wizard, minimal bundle size | [Svelte Guide](./templates/svelte/README.md) |
+| `vue` | Vue 3 Composition API | `<script setup lang="ts">`, Vue reactivity | [Vue Guide](./templates/vue/README.md) |
+| `vanilla` | Zero-Framework HTML/CSS/TS | Smallest possible binary footprint | [Vanilla Guide](./templates/vanilla/README.md) |
 
 ---
 
@@ -67,7 +67,7 @@ Run `init` inside your Tauri v2 project and pick the framework you love:
 
 ### Prerequisites
 
-- **Bun** `>= 1.1` or **Node.js** `>= 20.19.0`
+- **Bun** `>= 1.1` or **Node.js** `>= 22.12.0`
 - **Rust** toolchain (`rustc`, `cargo`) + Windows MSVC Build Tools
 - **Tauri v2 CLI**: `@tauri-apps/cli` in your project (`bun add -d @tauri-apps/cli` / `npm install -D @tauri-apps/cli`) **or** `cargo-tauri` (`cargo install tauri-cli`) — required for `tci dev --tauri` and full app builds
 - **Optional (Authenticode signing)**: Windows SDK containing `signtool.exe`
@@ -88,8 +88,8 @@ bunx @tauri-custom-installer/cli@latest init --template svelte
 # Or using npx:
 npx @tauri-custom-installer/cli@latest init --template svelte
 
-# Other templates (react [default], nebula-3d / 3d, vue, vanilla):
-# bunx @tauri-custom-installer/cli@latest init --template nebula-3d
+# Other templates (react [default], 3d, vue, vanilla):
+# bunx @tauri-custom-installer/cli@latest init --template 3d
 # bunx @tauri-custom-installer/cli@latest init --template react
 ```
 
@@ -121,7 +121,7 @@ bunx tci dev            # or: bun run installer:dev / npx tci dev
 ```
 
 Open your template's local Vite URL and append `?scenario=<name>` to test every edge case without compiling Rust:
-- **Template dev ports**: `react` & `nebula-3d` → `http://localhost:1421`, `vanilla` → `http://localhost:1422`, `svelte` → `http://localhost:1423`, `vue` → `http://localhost:1424`.
+- **Template dev ports**: `react` & `3d` → `http://localhost:1421`, `vanilla` → `http://localhost:1422`, `svelte` → `http://localhost:1423`, `vue` → `http://localhost:1424`.
 - `?scenario=success` — Normal clean install flow.
 - `?scenario=app_running` — App process currently running; tests PID termination prompt.
 - `?scenario=already_installed_upgrade` — Existing installation detected; upgrade flow.

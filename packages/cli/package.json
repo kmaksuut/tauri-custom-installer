@@ -1,7 +1,11 @@
 {
   "name": "@tauri-custom-installer/cli",
   "version": "0.4.2",
-  "description": "CLI toolkit for Tauri Custom Installer — build custom Tauri v2 installers with Tauri v2 itself",
+  "description": "CLI toolkit (tci) for scaffolding, developing, signing, and packaging standalone Windows SFX V3/V4 Hybrid Post-Quantum (Ed25519 + ML-DSA-65) custom installers for Tauri v2 — React wizard, 3D (Three.js), Svelte 5, Vue 3, and Vanilla templates without NSIS",
+  "homepage": "https://github.com/kmaksuut/tauri-custom-installer#readme",
+  "bugs": {
+    "url": "https://github.com/kmaksuut/tauri-custom-installer/issues"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -25,7 +29,7 @@
     "vendor"
   ],
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsc && node scripts/bundle-assets.cjs",
@@ -34,13 +38,13 @@
   },
   "dependencies": {
     "@noble/post-quantum": "^0.8.0",
-    "commander": "^13.1.0",
+    "commander": "^15.1.0",
     "picocolors": "^1.1.1",
-    "resedit": "^2"
+    "resedit": "^3.1.1"
   },
   "devDependencies": {
-    "@types/node": "^22.13.1",
-    "typescript": "^5.7.3"
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
   },
   "repository": {
     "type": "git",
@@ -50,12 +54,22 @@
     "tauri",
     "tauri-v2",
     "installer",
+    "custom-installer",
     "setup",
-    "nsis",
+    "sfx",
     "windows",
+    "nsis",
+    "post-quantum",
+    "ml-dsa",
+    "ed25519",
     "react",
+    "3d",
+    "threejs",
     "svelte",
-    "vue"
+    "vue",
+    "vanilla",
+    "cli",
+    "tci"
   ],
   "author": "kmaksuut",
   "license": "MIT"

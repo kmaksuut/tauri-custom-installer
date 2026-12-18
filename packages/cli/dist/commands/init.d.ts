@@ -1,6 +1,6 @@
 import { type AppConfig, ensureProjectGitignore } from '../utils/config';
 export { ensureProjectGitignore };
-export declare const AVAILABLE_TEMPLATES: readonly ["react", "nebula-3d", "svelte", "vue", "vanilla"];
+export declare const AVAILABLE_TEMPLATES: readonly ['react', '3d', 'svelte', 'vue', 'vanilla'];
 export interface InitOptions {
     template?: string;
     name?: string;

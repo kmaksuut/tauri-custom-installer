@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import { ShieldAlert } from 'lucide-react';
 import { InstallerApi } from '@tauri-custom-installer/client';
 import { useInstaller } from '@tauri-custom-installer/client/react';
 import { CompletedStep } from './components/CompletedStep';
+import { DestinationStep } from './components/DestinationStep';
 import { InstallingStep } from './components/InstallingStep';
+import { LicenseStep } from './components/LicenseStep';
 import { OptionsStep } from './components/OptionsStep';
 import { RunningWarningStep } from './components/RunningWarningStep';
 import { TitleBar } from './components/TitleBar';
@@ -43,6 +46,8 @@ export function App() {
     setAutoLaunchOnStartup,
     launchAfterInstall,
     setLaunchAfterInstall,
+    licenseAccepted,
+    setLicenseAccepted,
     runningProcesses,
     validation,
     progress,
@@ -63,9 +68,23 @@ export function App() {
     requiredBytes: REQUIRED_BYTES,
   });
 
+  const [optionsPage, setOptionsPage] = useState<'destination' | 'ready'>('destination');
+
   const resolvedName = manifest?.appName || APP_NAME;
   const resolvedVersion = manifest?.version || APP_VERSION;
   const resolvedPublisher = manifest?.publisher || PUBLISHER;
+
+  const titleSubtitle = isUninstallMode
+    ? 'UNINSTALL'
+    : step === 'welcome'
+      ? 'WELCOME'
+      : step === 'license'
+        ? 'LICENSE'
+        : step === 'options'
+          ? optionsPage === 'destination'
+            ? 'DESTINATION'
+            : 'READY'
+          : step.toUpperCase();
 
   // Dynamic ElectricBorder & Aurora state palette
   const borderTheme = isUninstallMode
@@ -98,6 +117,7 @@ export function App() {
             version={resolvedVersion}
             action={action}
             step={step}
+            optionsPage={optionsPage}
             isUninstallMode={isUninstallMode}
           />
 
@@ -105,7 +125,7 @@ export function App() {
           <div className="flex-1 flex flex-col min-w-0 h-full">
             <TitleBar
               title={isUninstallMode ? `${resolvedName} Uninstaller` : `${resolvedName} Setup`}
-              subtitle={isUninstallMode ? 'UNINSTALL' : step.toUpperCase()}
+              subtitle={titleSubtitle}
               onMinimize={minimize}
               onClose={exit}
             />
@@ -127,29 +147,55 @@ export function App() {
                       publisher={resolvedPublisher}
                       action={action}
                       existingVersion={systemInfo?.existing_version}
-                      licenseText={manifest?.licenseText}
-                      onExpressInstall={() => void startInstall()}
-                      onCustomInstall={() => setStep('options')}
+                      onCancel={() => void exit()}
+                      onNext={() => setStep('license')}
                     />
                   )}
 
-                  {step === 'options' && (
-                    <OptionsStep
+                  {step === 'license' && (
+                    <LicenseStep
+                      appName={resolvedName}
+                      publisher={resolvedPublisher}
+                      licenseText={manifest?.licenseText}
+                      licenseAccepted={licenseAccepted}
+                      setLicenseAccepted={setLicenseAccepted}
+                      onBack={() => setStep('welcome')}
+                      onNext={() => {
+                        setOptionsPage('destination');
+                        setStep('options');
+                      }}
+                    />
+                  )}
+
+                  {step === 'options' && optionsPage === 'destination' && (
+                    <DestinationStep
                       installPath={installPath}
                       setInstallPath={(p) => void setInstallPath(p)}
                       onBrowse={() => void browseInstallPath()}
                       installScope={installScope}
                       canChooseScope={manifest?.installMode === 'both'}
                       onScopeChange={(scope) => void setInstallScope(scope)}
+                      validation={validation}
+                      requiredBytes={manifest?.uncompressedSizeBytes || REQUIRED_BYTES}
+                      onBack={() => setStep('license')}
+                      onNext={() => setOptionsPage('ready')}
+                    />
+                  )}
+
+                  {step === 'options' && optionsPage === 'ready' && (
+                    <OptionsStep
+                      appName={resolvedName}
+                      installPath={installPath}
+                      installScope={installScope}
+                      requiredBytes={manifest?.uncompressedSizeBytes || REQUIRED_BYTES}
+                      action={action}
                       createDesktopShortcut={createDesktopShortcut}
                       setCreateDesktopShortcut={setCreateDesktopShortcut}
                       createStartMenuShortcut={createStartMenuShortcut}
                       setCreateStartMenuShortcut={setCreateStartMenuShortcut}
                       autoLaunchOnStartup={autoLaunchOnStartup}
                       setAutoLaunchOnStartup={setAutoLaunchOnStartup}
-                      validation={validation}
-                      requiredBytes={manifest?.uncompressedSizeBytes || REQUIRED_BYTES}
-                      onBack={() => setStep('welcome')}
+                      onBack={() => setOptionsPage('destination')}
                       onInstall={() => void startInstall()}
                     />
                   )}
@@ -159,7 +205,10 @@ export function App() {
                       appName={resolvedName}
                       processNames={runningProcesses.process_names}
                       onTerminateAndContinue={() => void terminateRunningAndInstall()}
-                      onCancel={() => setStep('options')}
+                      onCancel={() => {
+                        setOptionsPage('ready');
+                        setStep('options');
+                      }}
                     />
                   )}
 
@@ -219,10 +268,13 @@ export function App() {
                         <div className="flex items-center justify-between gap-2">
                           <button
                             type="button"
-                            onClick={() => setStep('options')}
+                            onClick={() => {
+                              setOptionsPage('ready');
+                              setStep('options');
+                            }}
                             className="flex-1 py-2 px-4 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-bold text-xs"
                           >
-                            Return to Options
+                            Return to Setup
                           </button>
                           <button
                             type="button"

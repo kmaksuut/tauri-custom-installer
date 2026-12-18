@@ -1,7 +1,11 @@
 {
   "name": "@tauri-custom-installer/client",
   "version": "0.4.2",
-  "description": "Framework-agnostic Client SDK and adapters (React, Svelte, Vue, Solid, Vanilla) for Tauri v2 custom installers",
+  "description": "Framework-agnostic TypeScript SDK, reactive installer store, 11-locale i18n/RTL engine, browser dev simulator, and React/Svelte/Vue/Solid adapters for Tauri v2 custom Windows installers (SFX V3/V4)",
+  "homepage": "https://github.com/kmaksuut/tauri-custom-installer#readme",
+  "bugs": {
+    "url": "https://github.com/kmaksuut/tauri-custom-installer/issues"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -56,10 +60,10 @@
     }
   },
   "devDependencies": {
-    "@tauri-apps/api": "^2.0.0",
-    "@types/react": "^19.0.8",
-    "react": "^19.0.0",
-    "typescript": "^5.7.3"
+    "@tauri-apps/api": "^2.13.0",
+    "@types/react": "^19.3.4",
+    "react": "^19.3.1",
+    "typescript": "^7.1.2"
   },
   "repository": {
     "type": "git",
@@ -67,13 +71,21 @@
   },
   "keywords": [
     "tauri",
+    "tauri-v2",
     "installer",
+    "custom-installer",
+    "sfx",
     "windows",
-    "nsis",
+    "sdk",
+    "typescript",
+    "i18n",
+    "rtl",
     "react",
+    "3d",
     "svelte",
     "vue",
-    "solid"
+    "solid",
+    "vanilla"
   ],
   "author": "kmaksuut",
   "license": "MIT"

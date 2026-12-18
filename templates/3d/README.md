@@ -1,14 +1,13 @@
-# Nebula 3D Installer Template (Three.js Shaders + Spatial Console UI)
+# 3D Installer Template (Three.js Shaders + Spatial Console UI)
 
 An interactive spatial 3D installer built with **Tauri v2**, **React 19**, **Tailwind CSS**, and **Three.js** custom GLSL shaders + physical iridescent materials — complete with crisp opaque dark surfaces (zero OS chrome/glass bleed-through), zero-dependency procedural Web Audio SFX, and graceful software fallbacks.
 
 ## Quick Start
 
 ```bash
-bunx @tauri-custom-installer/cli init --template nebula-3d
+bunx @tauri-custom-installer/cli init --template 3d
 # or using npm / npx:
-npx @tauri-custom-installer/cli init --template nebula-3d
-# aliases: --template 3d | nebula | spatial | gaming | futuristic-3d
+npx @tauri-custom-installer/cli init --template 3d
 ```
 
 Then preview in the browser simulator (`http://localhost:1421`) or native Tauri sandbox:

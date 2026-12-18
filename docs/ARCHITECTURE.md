@@ -11,7 +11,7 @@ tauri-custom-installer/
 │   ├── runtime/     # Prebuilt Tauri v2 SFX stub executable (tci-runtime.exe)
 │   ├── client/      # TypeScript SDK (InstallerApi, createInstallerStore, Mock driver, framework adapters)
 │   └── cli/         # CLI toolkit (tci init, dev, build, cert, winget, upgrade, clean, check)
-├── templates/       # Official starter UIs: react, nebula-3d, svelte, vue, vanilla
+├── templates/       # Official starter UIs: react, 3d, svelte, vue, vanilla
 ├── scripts/         # orchestrate.mjs (clean, sync, audit, audit:ui, audit:diff, verify)
 └── docs/            # Architecture, Integration, CI/CD, Registry specs
 ```

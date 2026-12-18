@@ -110,10 +110,10 @@ Layout inside `<AppName>-Setup-<Version>-<Arch>.exe`:
 
 Recommended project setup (Bun or npm):
 1. `bun add -d @tauri-custom-installer/cli@latest` (or `npm install -D @tauri-custom-installer/cli@latest`)
-2. `bunx tci init --template svelte` (choices: `react`, `nebula-3d`, `svelte`, `vue`, `vanilla`)
+2. `bunx tci init --template svelte` (choices: `react`, `3d`, `svelte`, `vue`, `vanilla`)
 3. `cd installer && bun install && cd ..`
 4. `bunx tci check`
-5. `bunx tci dev` (browser HMR simulator: `react`/`nebula-3d` `:1421`, `vanilla` `:1422`, `svelte` `:1423`, `vue` `:1424`) **or** `bunx tci dev --tauri` (native Tauri window with `TCI_DRY_RUN=1` registry sandbox)
+5. `bunx tci dev` (browser HMR simulator: `react`/`3d` `:1421`, `vanilla` `:1422`, `svelte` `:1423`, `vue` `:1424`) **or** `bunx tci dev --tauri` (native Tauri window with `TCI_DRY_RUN=1` registry sandbox)
 6. `bunx tci cert keygen [--hybrid] [--force]` (auto-provisioned during `tci init` and local `tci build`; writes `sign` into `tci.config.json`)
 7. `bunx tci build [--auto-keygen]` & `bunx tci cert verify dist/<AppName>-Setup-<version>-x64.exe`
 

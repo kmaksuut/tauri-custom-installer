@@ -39,7 +39,7 @@ This repository includes a zero-dependency permanent orchestrator script at `scr
   ```
   Verifies:
   1. Version, `publishConfig.access = "public"`, and repository URL parity across every `package.json`, `Cargo.toml`, and `packages/runtime/tauri.conf.json`.
-  2. Template parity across all templates in `templates/` (`README.md`, `index.html`, `package.json`, `src-tauri/Cargo.toml`, `@tauri-custom-installer/client`, `validateInstallPath`, `checkRunning`, error/uninstall flows, and WebGL guards in `nebula-3d`).
+  2. Template parity across all templates in `templates/` (`README.md`, `index.html`, `package.json`, `src-tauri/Cargo.toml`, `@tauri-custom-installer/client`, `validateInstallPath`, `checkRunning`, error/uninstall flows, and WebGL guards in `3d`).
   3. Rust core security invariants (`get_authoritative_manifest`, `sanitize_archive_entry_path`, `is_reparse_point`, `safe_create_dir_all`, `safe_create_file`, `lock_verified_executable`, `create_restricted_directory`, `verify_dir_ownership`, `validate_external_url`, `is_allowed_hook_registry_key`, `verify_v3_footer`, `require_pinned_v3`, `InstallTransaction`, `MISSING_THUMBPRINT`, `ELEVATION_REQUIRED`), strict CSP (zero `script-src 'unsafe-inline'`), and absence of `powershell`/`cmd.exe`/`wscript`/`cscript`/`certutil`/`rundll32` shell-outs.
   4. Presence of AI contributor & LLM tooling (`AGENTS.md`, `CLAUDE.md`, `llms.txt`, `llms-full.txt`, `CHANGELOG.md`, `.cursor/rules/tauri-custom-installer.mdc`, `.github/copilot-instructions.md`, `.agents/skills/*`).
   5. Secret/diff hygiene (no `.pfx`, `.p12`, `.key`, `.env`, `certs/`, private key PEMs, or `eval`/`new Function`) and tarball cleanliness.
