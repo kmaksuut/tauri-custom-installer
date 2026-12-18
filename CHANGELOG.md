@@ -5,6 +5,24 @@ All notable changes to `tauri-custom-installer` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-18
+
+### Security
+- **PE Authenticode Canonical Hashing & Trailer Validation (`packages/core/src/footer.rs`, `packages/cli/src/utils/sfx.ts`, `tci build`)**: Canonicalized PE `CheckSum` and `IMAGE_DIRECTORY_ENTRY_SECURITY` (`DataDirectory[4]`) across runtime SHA-256 digests so Authenticode signatures coexist cleanly with SFX V3/V4 pinning, added `verify_pe_trailer_integrity` to reject non-Authenticode trailing slack bytes, and added `tci build --require-authenticode`.
+- **Hardlinks, Non-Truncating Writes & AV Lock Retries (`packages/core/src/safe_fs.rs`, `extractor.rs`, `transaction.rs`)**: Enforced `nNumberOfLinks == 1` via `GetFileInformationByHandleEx` (`FileStandardInfo`), switched overwrites to non-truncating `CREATE_NEW` / atomic `FileRenameInfo` staging (`atomic_write_file`, `safe_replace_file_from_temp`), added bounded retries for transient Defender `ERROR_SHARING_VIOLATION` locks during extraction and rollback cleanup, and replaced recursive tree deletions with handle-verified traversal.
+- **Uninstaller Trust Boundary, Elevated WebView2 Isolation & DLL Hardening (`packages/core/src/{uninstaller.rs,lib.rs,commands.rs}`, `packages/runtime/build.rs`, `templates/*/src-tauri/build.rs`)**: Validated every `.tci/manifest.json` file/entry at uninstall time via opened-handle checks inside the verified install root (`verify_dir_ownership`, failing closed with `UNVERIFIED_TARGET`); isolated elevated `WEBVIEW2_USER_DATA_FOLDER` under restricted `%ProgramData%\tci-webview2`; de-elevated child app launches, external URL opening, and `IFileOpenDialog` folder picking to the interactive Explorer token via `CreateProcessWithTokenW`; and enforced `/DEPENDENTLOADFLAG:0x800` + `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` + `SetDllDirectoryW("")`.
+- **URL Scheme Ownership & Root CA Opt-In Gate (`packages/core/src/{registry.rs,certs.rs,Cargo.toml}`)**: Enforced strict RFC 3986 URL scheme validation (`^[A-Za-z][A-Za-z0-9+.-]{0,63}$`, blocking reserved/`ms-*` schemes), per-hive `TciOwnerAppId` multi-app ownership handoff and HKCU/HKLM shadowing cleanup, and gated Windows `Root` CA store enrollment behind opt-in Cargo feature `root-ca-install` (disabled by default) + `allowRootCa`.
+- **Supply Chain & Fuzzing (`deny.toml`, `packages/core/fuzz/`, `.github/workflows/{ci.yml,release.yml}`)**: Added `deny.toml`, `fuzz_manifest_parser` `cargo-fuzz` target, and automated `cargo deny check advisories sources` / `bun audit` CI gates.
+
+### Changed
+- **React Multi-Step Wizard (`templates/react`)**: Converted the React starter template from Express/Customize into a classic **Welcome → License → Destination → Shortcuts & Ready → Install → Finish** wizard (`WelcomeStep.tsx`, new `LicenseStep.tsx`, new `DestinationStep.tsx`, `OptionsStep.tsx`, 6-step `StepIndicator.tsx`) preserving `@tauri-custom-installer/client/react` parity and `ElectricBorder` / `SpotlightCard` visual design.
+- **Canonical `3d` Template Rename & Alias Removal (`templates/3d`)**: Renamed `templates/nebula-3d` to `templates/3d` and removed legacy template aliases from `tci init`, READMEs, and documentation.
+- **Updated npm Metadata & Minimum Node.js Engine (`packages/cli`, `packages/client`)**: Refreshed npm package descriptions, keywords, homepage/bugs fields, and READMEs across `@tauri-custom-installer/cli` and `@tauri-custom-installer/client`; raised minimum `engines.node` to `>= 22.12.0`.
+
+### Dependencies
+- **JS/TS & Templates**: Upgraded `typescript` (`^7.1.2`), `commander` (`^15.1.0`), `resedit` (`^3.1.1`), `vite` (`^8.4.4`), `tailwindcss` & `@tailwindcss/vite` (`^4.3.5`, replacing legacy PostCSS/Tailwind v3 configs in `react` and `3d`), `lucide-react` (`^1.94.0`), `three` & `@types/three` (`^0.187.0`), `@tauri-apps/api` (`^2.13.0`), `react` / `react-dom` (`^19.3.1`), `tailwind-merge` (`^3.7.3`), `svelte` (`^5.61.1`), `@sveltejs/vite-plugin-svelte` (`^7.3.3`), `vue` (`^3.5.48`), `@vitejs/plugin-vue` (`^6.1.2`), and `@vitejs/plugin-react` (`^6.3.1`).
+- **Rust (`packages/core`, `Cargo.lock`)**: Updated `tauri` (`2.13.1`), `tauri-build` (`2.8.1`), `wry` (`0.58.2`), `zip` (`9.10.0`), and `serde_json` (`1.0.157`).
+
 ## [0.4.2] - 2026-12-18
 
 ### Fixed

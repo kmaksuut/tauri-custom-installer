@@ -1,6 +1,6 @@
 {
   "name": "tauri-custom-installer",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Build modern, web-based (React wizard, 3D Three.js, Svelte 5, Vue 3, Vanilla) standalone Windows SFX V3/V4 Hybrid Post-Quantum installers for Tauri v2 without NSIS",
   "homepage": "https://github.com/kmaksuut/tauri-custom-installer#readme",
   "bugs": {

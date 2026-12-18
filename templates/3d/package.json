@@ -1,6 +1,6 @@
 {
   "name": "tauri-custom-installer-template-3d",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,6 +1,6 @@
 {
   "name": "@tauri-custom-installer/cli",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "CLI toolkit (tci) for scaffolding, developing, signing, and packaging standalone Windows SFX V3/V4 Hybrid Post-Quantum (Ed25519 + ML-DSA-65) custom installers for Tauri v2 — React wizard, 3D (Three.js), Svelte 5, Vue 3, and Vanilla templates without NSIS",
   "homepage": "https://github.com/kmaksuut/tauri-custom-installer#readme",
   "bugs": {

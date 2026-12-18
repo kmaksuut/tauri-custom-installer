@@ -1,6 +1,6 @@
 {
   "name": "@tauri-custom-installer/client",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Framework-agnostic TypeScript SDK, reactive installer store, 11-locale i18n/RTL engine, browser dev simulator, and React/Svelte/Vue/Solid adapters for Tauri v2 custom Windows installers (SFX V3/V4)",
   "homepage": "https://github.com/kmaksuut/tauri-custom-installer#readme",
   "bugs": {

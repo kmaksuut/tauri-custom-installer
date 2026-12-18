@@ -1,6 +1,6 @@
 [package]
 name = "tauri-custom-installer-template-svelte"
-version = "0.4.2"
+version = "0.4.3"
 description = "Svelte custom installer for Tauri v2"
 edition = "2021"
 
