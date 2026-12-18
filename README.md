@@ -11,9 +11,9 @@ Build fast, customizable, web-powered **Windows Self-Extracting (SFX V3 / Hybrid
 > `tauri-custom-installer` (`v0.4.0+`) replaces legacy script-based installers with a compact Tauri v2 SFX runtime stub (`tci-runtime.exe`), streaming `.tar.zst` / `.zip` decompression, native Win32 OS integration (zero runtime PowerShell/shell-outs), strict-CSP release UI obfuscation, **mandatory release Ed25519 signing (SFX V3)** or **Hybrid Ed25519 + FIPS 204 ML-DSA-65 post-quantum signing (SFX V4)**, SHA-256 CTR armoring, unified LIFO transactional rollback, and browser-based hot-reload previewing.
 
 <p align="center">
-  <img src="./assets/tci1.png" alt="Tauri Custom Installer Welcome Screen" width="48%" />
+  <img src="./assets/tci-react.png" alt="Tauri Custom Installer Welcome Screen" width="48%" />
   &nbsp;
-  <img src="./assets/tci2.png" alt="Tauri Custom Installer Progress View" width="48%" />
+  <img src="./assets/tci-svelte.png" alt="Tauri Custom Installer Progress View" width="48%" />
 </p>
 
 ---
